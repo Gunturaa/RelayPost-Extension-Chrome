@@ -2,6 +2,7 @@
   "rewrites": [
     { "source": "/upgrade", "destination": "/upgrade.html" },
     { "source": "/privacy", "destination": "/privacy.html" },
-    { "source": "/admin", "destination": "/admin.html" }
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/inbox", "destination": "/inbox.html" }
   ]
 }

@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Monitoring Inbox | RelayPost</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script defer src="/site.js"></script>
+  <style>
+    .inbox-main {
+      max-width: var(--container);
+      margin: 0 auto;
+      padding: 32px 24px 64px;
+    }
+
+    .login-box {
+      max-width: 440px;
+      margin: 56px auto;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-top: 3px solid var(--ink);
+      border-radius: var(--radius-md);
+      padding: 28px;
+    }
+
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      margin-bottom: 20px;
+    }
+
+    .summary-cell {
+      padding: 16px 20px;
+      border-right: 1px solid var(--rule);
+    }
+    .summary-cell:last-child { border-right: none; }
+    .summary-label { font-size: 0.82rem; font-weight: 600; color: var(--muted); }
+    .summary-val {
+      margin-top: 4px;
+      font-family: var(--font-serif);
+      font-size: 1.75rem;
+      font-weight: 600;
+      line-height: 1.1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .search-input {
+      flex: 1 1 240px;
+      max-width: 340px;
+      min-height: 44px;
+      padding: 9px 12px;
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.92rem;
+    }
+
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .seg-btn {
+      min-height: 44px;
+      padding: 8px 12px;
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .seg-btn:hover { background: var(--surface-alt); }
+    .seg-btn.is-active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+
+    .inbox-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.35fr);
+      gap: 20px;
+      align-items: start;
+    }
+
+    .conv-list {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .conv-btn {
+      width: 100%;
+      text-align: left;
+      background: var(--surface);
+      color: var(--ink);
+      border: none;
+      border-bottom: 1px solid var(--rule);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font: inherit;
+    }
+    .conv-btn:last-child { border-bottom: none; }
+    .conv-btn:hover { background: var(--surface-alt); }
+    .conv-btn.is-selected {
+      background: var(--surface-alt);
+      border-left: 3px solid var(--accent);
+    }
+
+    .conv-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .conv-name {
+      font-weight: 700;
+      font-size: 0.94rem;
+    }
+
+    .conv-snippet {
+      font-size: 0.88rem;
+      color: var(--muted);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .conv-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .tag {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 2px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .tag-needs { background: var(--warn-soft); color: var(--warn); }
+    .tag-replied { background: var(--ok-soft); color: var(--ok); }
+    .tag-closed { background: var(--surface-alt); color: var(--muted); border: 1px solid var(--rule); }
+    .tag-hot { background: var(--danger-soft); color: var(--danger); }
+
+    .detail-pane {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-md);
+      padding: 20px;
+      min-height: 420px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .detail-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .thread-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 360px;
+      overflow-y: auto;
+      padding: 4px 2px;
+    }
+
+    .msg-bubble {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--rule);
+      max-width: 88%;
+    }
+    .msg-inbound {
+      align-self: flex-start;
+      background: var(--bg);
+    }
+    .msg-outbound {
+      align-self: flex-end;
+      background: var(--surface-alt);
+      border-color: var(--rule-strong);
+    }
+    .msg-head {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .reply-form {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--rule);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .reply-form textarea {
+      width: 100%;
+      min-height: 88px;
+      padding: 10px 12px;
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.94rem;
+      resize: vertical;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .field label { font-size: 0.86rem; font-weight: 600; }
+    .field input {
+      width: 100%;
+      min-height: 44px;
+      padding: 9px 12px;
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--ink);
+      font: inherit;
+    }
+
+    .alert-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 0.9rem;
+      margin-bottom: 16px;
+      display: none;
+    }
+    .alert-box.is-visible { display: block; }
+    .alert-box.is-error {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border: 1px solid var(--danger);
+    }
+
+    .empty-box {
+      padding: 24px;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .hidden { display: none !important; }
+
+    @media (max-width: 900px) {
+      .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .summary-cell { border-bottom: 1px solid var(--rule); }
+      .summary-cell:nth-child(2n) { border-right: none; }
+      .inbox-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 680px) {
+      .inbox-main { padding: 20px 16px 48px; }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main" class="skip-link">Lewati ke konten utama</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <path d="M21 3L3 10.2c-.8.3-.7 1.5.1 1.7l7.2 2.1 2.1 7.2c.2.8 1.4.9 1.7.1L21.7 3.8c.3-.7-.3-1.3-.7-.8z" fill="currentColor"/>
+          </svg>
+        </span>
+        <span>RelayPost Inbox</span>
+      </a>
+
+      <div class="header-controls">
+        <nav class="nav-links" aria-label="Navigasi inbox">
+          <a href="/">Beranda</a>
+          <a href="/admin">Admin Lisensi</a>
+          <a href="/inbox" aria-current="page">Inbox FB</a>
+        </nav>
+        <button id="themeToggle" type="button" class="theme-toggle" aria-pressed="false">Mode Gelap</button>
+        <button id="logoutBtn" type="button" class="btn-secondary hidden">Keluar</button>
+        <button id="menuToggle" type="button" class="menu-toggle" aria-expanded="false" aria-controls="mobileDrawer">Menu</button>
+      </div>
+    </div>
+
+    <div id="mobileDrawer" class="mobile-drawer">
+      <nav aria-label="Navigasi seluler">
+        <a href="/">Beranda</a>
+        <a href="/admin">Admin Lisensi</a>
+        <a href="/inbox" aria-current="page">Inbox FB</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="inbox-main">
+    <section id="loginView" class="login-box" aria-labelledby="login-title">
+      <h1 id="login-title" style="font-size: 1.85rem;">Monitoring Pesan Masuk</h1>
+      <p style="margin: 8px 0 20px; color: var(--muted);">
+        Pantau DM Messenger dan komentar Facebook Page yang masuk agar calon pembeli tidak terlewat.
+      </p>
+      <div id="loginError" class="alert-box is-error" role="alert"></div>
+      <form id="loginForm">
+        <div class="field">
+          <label for="adminPasswordInput">Password Admin</label>
+          <input id="adminPasswordInput" type="password" placeholder="Masukkan ADMIN_PASSWORD" autocomplete="current-password" required />
+        </div>
+        <button id="loginSubmitBtn" type="submit" class="btn-primary" style="width: 100%;">Masuk</button>
+      </form>
+    </section>
+
+    <section id="dashboardView" class="hidden" aria-label="Antrean pesan Facebook Page">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; margin-bottom: 18px;">
+        <div>
+          <h1 style="font-size: clamp(1.7rem, 1.3rem + 1.4vw, 2.3rem);">Antrean Calon Pembeli (Facebook Page)</h1>
+          <p style="margin-top: 4px; color: var(--muted);">
+            Endpoint Webhook Meta: <code>/api/meta-webhook</code>. Pesan baru otomatis diteruskan ke Discord jika <code>DISCORD_WEBHOOK_URL</code> aktif.
+          </p>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button id="testDiscordBtn" type="button" class="btn-secondary">Tes Alert Discord</button>
+          <button id="refreshBtn" type="button" class="btn-primary">Muat Ulang</button>
+        </div>
+      </div>
+
+      <div id="globalAlert" class="alert-box is-error" role="alert"></div>
+
+      <div class="summary-strip" aria-label="Ringkasan pesan masuk">
+        <div class="summary-cell">
+          <div class="summary-label">Perlu Dibalas</div>
+          <div class="summary-val" id="statNeedsReply" style="color: var(--warn);">0</div>
+        </div>
+        <div class="summary-cell">
+          <div class="summary-label">Hot Lead</div>
+          <div class="summary-val" id="statHot" style="color: var(--danger);">0</div>
+        </div>
+        <div class="summary-cell">
+          <div class="summary-label">Total Percakapan</div>
+          <div class="summary-val" id="statTotal">0</div>
+        </div>
+        <div class="summary-cell">
+          <div class="summary-label">Integrasi</div>
+          <div class="summary-val" id="statConfig" style="font-size: 0.95rem; font-family: var(--font-sans); padding-top: 6px;">Memeriksa...</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <label for="searchInput" class="sr-only">Cari nama pengirim atau isi pesan</label>
+        <input id="searchInput" type="search" class="search-input" placeholder="Cari nama pengirim atau isi pesan..." />
+        <div class="filter-row" role="group" aria-label="Filter percakapan">
+          <button type="button" class="seg-btn is-active" data-filter="all">Semua</button>
+          <button type="button" class="seg-btn" data-filter="needs_reply">Perlu Dibalas</button>
+          <button type="button" class="seg-btn" data-filter="hot">Hot Lead</button>
+          <button type="button" class="seg-btn" data-filter="fb_dm">DM Page</button>
+          <button type="button" class="seg-btn" data-filter="fb_comment">Komentar Page</button>
+          <button type="button" class="seg-btn" data-filter="closed">Selesai</button>
+        </div>
+      </div>
+
+      <div class="inbox-grid">
+        <div class="conv-list" id="convList" aria-label="Daftar percakapan">
+          <div class="empty-box">Memuat percakapan...</div>
+        </div>
+
+        <div class="detail-pane" id="detailPane" aria-live="polite">
+          <div class="empty-box">Pilih salah satu percakapan di sebelah kiri untuk membaca isi pesan dan membalas.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = "relaypost_admin_pw";
+      const API_URL = "/api/inbox";
+
+      let adminPassword = sessionStorage.getItem(STORAGE_KEY) || "";
+      let conversations = [];
+      let selectedId = null;
+      let activeFilter = "all";
+
+      const $ = (id) => document.getElementById(id);
+      const loginView = $("loginView");
+      const dashboardView = $("dashboardView");
+      const logoutBtn = $("logoutBtn");
+      const loginError = $("loginError");
+      const globalAlert = $("globalAlert");
+      const convListEl = $("convList");
+      const detailPaneEl = $("detailPane");
+      const toastEl = $("toast");
+
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("is-visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("is-visible"), 2400);
+      }
+
+      function showError(el, msg) {
+        if (!msg) {
+          el.textContent = "";
+          el.classList.remove("is-visible");
+          return;
+        }
+        el.textContent = msg;
+        el.classList.add("is-visible");
+      }
+
+      async function apiFetch(method, body, query = "") {
+        const res = await fetch(API_URL + query, {
+          method,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Password": adminPassword
+          },
+          body: body ? JSON.stringify(body) : undefined
+        });
+        const data = await res.json().catch(() => ({ ok: false, error: "Respon server tidak valid." }));
+        if (!res.ok) {
+          const err = new Error(data.error || `Error ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function escapeHtml(str) {
+        return String(str || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function formatWaitTime(iso) {
+        if (!iso) return "";
+        const mins = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
+        if (mins < 1) return "Baru saja";
+        if (mins < 60) return `${mins} menit lalu`;
+        const hrs = Math.floor(mins / 60);
+        if (hrs < 24) return `${hrs} jam lalu`;
+        return `${Math.floor(hrs / 24)} hari lalu`;
+      }
+
+      function channelLabel(ch) {
+        if (ch === "fb_dm") return "FB DM";
+        if (ch === "fb_comment") return "Komentar FB";
+        return "WhatsApp";
+      }
+
+      function renderSummary(config) {
+        const needs = conversations.filter((c) => c.status === "needs_reply").length;
+        const hot = conversations.filter((c) => c.is_hot_lead && c.status !== "closed").length;
+        $("statNeedsReply").textContent = String(needs);
+        $("statHot").textContent = String(hot);
+        $("statTotal").textContent = String(conversations.length);
+        if (config) {
+          const parts = [];
+          parts.push(config.hasPageToken ? "FB Token OK" : "FB Token belum ada");
+          parts.push(config.hasDiscordWebhook ? "Discord OK" : "Discord belum ada");
+          $("statConfig").textContent = parts.join(" | ");
+        }
+      }
+
+      function renderList() {
+        const q = $("searchInput").value.trim().toLowerCase();
+        const filtered = conversations.filter((c) => {
+          if (activeFilter === "needs_reply" && c.status !== "needs_reply") return false;
+          if (activeFilter === "hot" && !c.is_hot_lead) return false;
+          if (activeFilter === "fb_dm" && c.channel !== "fb_dm") return false;
+          if (activeFilter === "fb_comment" && c.channel !== "fb_comment") return false;
+          if (activeFilter === "closed" && c.status !== "closed") return false;
+          if (!q) return true;
+          return `${c.sender_name || ""} ${c.last_message || ""}`.toLowerCase().includes(q);
+        });
+
+        // Sort needs_reply first, then newest inbound
+        filtered.sort((a, b) => {
+          const score = (s) => (s === "needs_reply" ? 0 : s === "replied" ? 1 : 2);
+          const diff = score(a.status) - score(b.status);
+          if (diff !== 0) return diff;
+          return Date.parse(b.last_inbound_at || 0) - Date.parse(a.last_inbound_at || 0);
+        });
+
+        if (conversations.length === 0) {
+          convListEl.innerHTML =
+            '<div class="empty-box">Belum ada pesan atau komentar Facebook Page yang masuk ke webhook. Klik "Tes Alert Discord" untuk menguji notifikasi, lalu hubungkan Meta Webhook ke <code>/api/meta-webhook</code>.</div>';
+          return;
+        }
+
+        if (filtered.length === 0) {
+          convListEl.innerHTML =
+            '<div class="empty-box">Tidak ada percakapan yang cocok dengan filter atau pencarian saat ini.</div>';
+          return;
+        }
+
+        convListEl.innerHTML = filtered
+          .map((c) => {
+            const statusTag =
+              c.status === "needs_reply"
+                ? '<span class="tag tag-needs">Perlu Dibalas</span>'
+                : c.status === "replied"
+                  ? '<span class="tag tag-replied">Sudah Dibalas</span>'
+                  : '<span class="tag tag-closed">Selesai</span>';
+
+            return `
+              <button type="button" class="conv-btn ${c.id === selectedId ? "is-selected" : ""}" data-conv-id="${escapeHtml(c.id)}">
+                <div class="conv-top">
+                  <span class="conv-name">${escapeHtml(c.sender_name || "Pengguna Facebook")}</span>
+                  <span>${statusTag}</span>
+                </div>
+                <div class="conv-snippet">${escapeHtml(c.last_message || "-")}</div>
+                <div class="conv-meta">
+                  <span>${escapeHtml(channelLabel(c.channel))}</span>
+                  ${c.is_hot_lead ? '<span class="tag tag-hot">Hot Lead</span>' : ""}
+                  <span>${escapeHtml(formatWaitTime(c.last_inbound_at))}</span>
+                </div>
+              </button>
+            `;
+          })
+          .join("");
+      }
+
+      async function openConversation(id) {
+        selectedId = id;
+        renderList();
+        detailPaneEl.innerHTML = '<div class="empty-box">Memuat riwayat pesan...</div>';
+
+        try {
+          const data = await apiFetch("GET", null, `?conversationId=${encodeURIComponent(id)}`);
+          const conv = data.conversation;
+          const msgs = Array.isArray(data.messages) ? data.messages : [];
+
+          detailPaneEl.innerHTML = `
+            <div class="detail-head">
+              <div>
+                <h2 style="font-size: 1.35rem;">${escapeHtml(conv.sender_name || "Pengguna Facebook")}</h2>
+                <div class="conv-meta" style="margin-top: 4px;">
+                  <span>${escapeHtml(channelLabel(conv.channel))}</span>
+                  ${conv.is_hot_lead ? '<span class="tag tag-hot">Hot Lead</span>' : ""}
+                  ${conv.post_url ? `<a href="${escapeHtml(conv.post_url)}" target="_blank" rel="noopener noreferrer">Buka Postingan FB</a>` : ""}
+                </div>
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                ${conv.status !== "closed"
+                  ? `<button type="button" class="btn-secondary" data-status-action="closed">Tandai Selesai</button>`
+                  : `<button type="button" class="btn-secondary" data-status-action="needs_reply">Buka Lagi</button>`}
+                <button type="button" class="btn-secondary" data-delete-conv="1" style="color: var(--danger); border-color: var(--danger);">Hapus</button>
+              </div>
+            </div>
+
+            <div class="thread-list">
+              ${msgs.length
+                ? msgs
+                    .map(
+                      (m) => `
+                  <div class="msg-bubble ${m.direction === "outbound" ? "msg-outbound" : "msg-inbound"}">
+                    <div class="msg-head">${escapeHtml(m.sender_name || (m.direction === "outbound" ? "Admin Page" : "Pengirim"))} | ${escapeHtml(new Date(m.created_at).toLocaleString("id-ID"))}</div>
+                    <div>${escapeHtml(m.body)}</div>
+                  </div>`
+                    )
+                    .join("")
+                : '<div class="empty-box">Belum ada isi pesan tersimpan.</div>'}
+            </div>
+
+            <form id="replyForm" class="reply-form">
+              <label for="replyTextarea" style="font-size: 0.86rem; font-weight: 600;">Balas langsung ke ${escapeHtml(channelLabel(conv.channel))}</label>
+              <textarea id="replyTextarea" placeholder="Tulis balasan untuk calon pembeli..." required></textarea>
+              <div style="display: flex; justify-content: flex-end;">
+                <button id="replySubmitBtn" type="submit" class="btn-primary">Kirim Balasan</button>
+              </div>
+            </form>
+          `;
+
+          const replyForm = document.getElementById("replyForm");
+          replyForm.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const txt = document.getElementById("replyTextarea").value.trim();
+            if (!txt) return;
+            const btn = document.getElementById("replySubmitBtn");
+            btn.disabled = true;
+            btn.textContent = "Mengirim...";
+            showError(globalAlert, "");
+            try {
+              await apiFetch("POST", { action: "reply", conversationId: id, message: txt });
+              showToast("Balasan terkirim ke Facebook Page");
+              await loadInbox();
+              await openConversation(id);
+            } catch (err) {
+              showError(globalAlert, err.message || "Gagal mengirim balasan.");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "Kirim Balasan";
+            }
+          });
+
+          const statusBtn = detailPaneEl.querySelector("[data-status-action]");
+          if (statusBtn) {
+            statusBtn.addEventListener("click", async () => {
+              const next = statusBtn.getAttribute("data-status-action");
+              await apiFetch("PATCH", { id, status: next });
+              showToast(next === "closed" ? "Percakapan ditandai selesai" : "Percakapan dibuka kembali");
+              await loadInbox();
+              await openConversation(id);
+            });
+          }
+
+          const delBtn = detailPaneEl.querySelector("[data-delete-conv]");
+          if (delBtn) {
+            delBtn.addEventListener("click", async () => {
+              if (!confirm("Hapus riwayat percakapan ini?")) return;
+              await apiFetch("DELETE", { id });
+              selectedId = null;
+              detailPaneEl.innerHTML = '<div class="empty-box">Percakapan dihapus. Pilih percakapan lain di sebelah kiri.</div>';
+              await loadInbox();
+            });
+          }
+        } catch (err) {
+          detailPaneEl.innerHTML = `<div class="empty-box" style="color: var(--danger);">${escapeHtml(err.message || "Gagal memuat detail.")}</div>`;
+        }
+      }
+
+      async function loadInbox() {
+        showError(globalAlert, "");
+        const data = await apiFetch("GET");
+        conversations = Array.isArray(data.conversations) ? data.conversations : [];
+        renderSummary(data.config);
+        renderList();
+      }
+
+      function enterDashboard() {
+        loginView.classList.add("hidden");
+        dashboardView.classList.remove("hidden");
+        logoutBtn.classList.remove("hidden");
+      }
+
+      function exitDashboard() {
+        adminPassword = "";
+        sessionStorage.removeItem(STORAGE_KEY);
+        dashboardView.classList.add("hidden");
+        logoutBtn.classList.add("hidden");
+        loginView.classList.remove("hidden");
+      }
+
+      $("loginForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showError(loginError, "");
+        const pw = $("adminPasswordInput").value.trim();
+        if (!pw) return;
+        const btn = $("loginSubmitBtn");
+        btn.disabled = true;
+        btn.textContent = "Memeriksa...";
+        adminPassword = pw;
+        try {
+          await loadInbox();
+          sessionStorage.setItem(STORAGE_KEY, pw);
+          enterDashboard();
+        } catch (err) {
+          adminPassword = "";
+          showError(loginError, err.message || "Password salah.");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Masuk";
+        }
+      });
+
+      logoutBtn.addEventListener("click", exitDashboard);
+
+      convListEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-conv-id]");
+        if (!btn) return;
+        openConversation(btn.dataset.convId);
+      });
+
+      $("searchInput").addEventListener("input", renderList);
+      document.querySelectorAll("button[data-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeFilter = btn.dataset.filter;
+          document.querySelectorAll("button[data-filter]").forEach((b) => {
+            b.classList.toggle("is-active", b === btn);
+          });
+          renderList();
+        });
+      });
+
+      $("refreshBtn").addEventListener("click", async () => {
+        try {
+          await loadInbox();
+          showToast("Inbox diperbarui");
+        } catch (err) {
+          showError(globalAlert, err.message);
+        }
+      });
+
+      $("testDiscordBtn").addEventListener("click", async () => {
+        showError(globalAlert, "");
+        try {
+          await apiFetch("POST", { action: "test_discord" });
+          showToast("Notifikasi tes terkirim ke Discord");
+        } catch (err) {
+          showError(globalAlert, err.message);
+        }
+      });
+
+      if (adminPassword) {
+        loadInbox()
+          .then(enterDashboard)
+          .catch(() => exitDashboard());
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -40,3 +40,45 @@ values
   ('RLY-PRO-BLN-DEMO', 'pro', 'active', 2, 'bulanan@example.com', now() + interval '30 days'),
   ('RLY-PRO-THN-DEMO', 'pro', 'active', 2, 'tahunan@example.com', now() + interval '365 days')
 on conflict (license_key) do nothing;
+
+-- ============================================================================
+-- Facebook Page (& future WhatsApp Business) Lead Monitoring Inbox Tables
+-- ============================================================================
+
+create table if not exists public.relaypost_inbox_conversations (
+  id uuid primary key default gen_random_uuid(),
+  channel text not null,                 -- 'fb_dm', 'fb_comment', or 'whatsapp'
+  external_id text unique not null,      -- e.g. 'fb_dm:<psid>' or 'fb_comment:<comment_id>'
+  sender_id text,
+  sender_name text,
+  post_id text,
+  post_url text,
+  last_message text,
+  last_direction text not null default 'inbound',
+  status text not null default 'needs_reply', -- 'needs_reply', 'replied', 'closed'
+  is_hot_lead boolean not null default false,
+  unread_count integer not null default 1,
+  last_inbound_at timestamptz not null default now(),
+  last_outbound_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.relaypost_inbox_messages (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.relaypost_inbox_conversations(id) on delete cascade,
+  external_msg_id text unique,
+  direction text not null,               -- 'inbound' or 'outbound'
+  sender_name text,
+  body text not null,
+  raw_payload jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_relaypost_inbox_conv_status
+  on public.relaypost_inbox_conversations (status, last_inbound_at desc);
+
+create index if not exists idx_relaypost_inbox_msg_conv
+  on public.relaypost_inbox_messages (conversation_id, created_at asc);
+
+alter table public.relaypost_inbox_conversations enable row level security;
+alter table public.relaypost_inbox_messages enable row level security;
