@@ -1307,6 +1307,32 @@
     }
   }
 
+  async function retryFailedGroups(failedResults, postPayload, deliveryPayload) {
+    const failedGroups = (failedResults || [])
+      .filter((g) => g && g.url)
+      .map((g) => ({ id: g.groupId || g.id || null, name: g.name || g.url, url: g.url }));
+    if (!failedGroups.length) return;
+    const postToUse = postPayload || buildPostPayload();
+    const deliveryToUse = deliveryPayload || state.delivery;
+    const res = await chrome.runtime.sendMessage({
+      action: "POST_PAYLOAD",
+      payload: {
+        post: postToUse,
+        groups: failedGroups,
+        delivery: deliveryToUse
+      }
+    });
+    if (res && !res.ok) {
+      toast(res.error || txt("Kampanye lain sedang berjalan.", "Another campaign is currently running."));
+      return;
+    }
+    switchTab("create");
+    toast(txt(
+      `Mengirim ulang ke ${failedGroups.length} grup yang gagal.`,
+      `Retrying ${failedGroups.length} failed group(s).`
+    ));
+  }
+
   function renderHistoryView() {
     const listEl = document.getElementById("historyList");
     const emptyEl = document.getElementById("historyEmpty");
@@ -1338,16 +1364,32 @@
           <p class="muted-text">${escapeHtml(run.textPreview || txt("(Tanpa teks)", "(No text)"))}</p>
         `;
         if (failedInRun.length) {
+          const actRow = document.createElement("div");
+          actRow.className = "inline-actions";
+          actRow.style.marginTop = "6px";
+
+          if (run.post) {
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "btn-primary btn-sm";
+            retryBtn.textContent = txt(
+              `Kirim Ulang Gagal (${failedInRun.length})`,
+              `Retry Failed (${failedInRun.length})`
+            );
+            retryBtn.addEventListener("click", () => retryFailedGroups(failedInRun, run.post, run.delivery));
+            actRow.appendChild(retryBtn);
+          }
+
           const cleanBtn = document.createElement("button");
           cleanBtn.type = "button";
           cleanBtn.className = "btn-mini";
-          cleanBtn.style.marginTop = "6px";
           cleanBtn.textContent = txt(
-            `Hapus ${failedInRun.length} Grup Gagal dari Semua Daftar`,
-            `Remove ${failedInRun.length} Failed Group(s) from All Lists`
+            `Hapus ${failedInRun.length} Grup Gagal`,
+            `Remove ${failedInRun.length} Failed`
           );
           cleanBtn.addEventListener("click", () => removeGroupsFromAllLists(failedInRun.map((g) => g.url)));
-          card.appendChild(cleanBtn);
+          actRow.appendChild(cleanBtn);
+          card.appendChild(actRow);
         }
 
         const rows = document.createElement("div");
@@ -1509,16 +1551,32 @@
     resList.innerHTML = "";
     const failedAll = (progress.results || []).filter((r) => r.status === "failed");
     if (failedAll.length) {
+      const bulkRow = document.createElement("div");
+      bulkRow.className = "inline-actions";
+      bulkRow.style.marginBottom = "6px";
+
+      if (progress.state !== "started" && progress.state !== "paused") {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn-primary btn-sm";
+        retryBtn.textContent = txt(
+          `Kirim Ulang Gagal (${failedAll.length})`,
+          `Retry Failed (${failedAll.length})`
+        );
+        retryBtn.addEventListener("click", () => retryFailedGroups(failedAll, progress.post, progress.delivery));
+        bulkRow.appendChild(retryBtn);
+      }
+
       const bulkBtn = document.createElement("button");
       bulkBtn.type = "button";
       bulkBtn.className = "btn-mini";
-      bulkBtn.style.marginBottom = "6px";
       bulkBtn.textContent = txt(
-        `Hapus ${failedAll.length} Grup Gagal dari Semua Daftar`,
-        `Remove ${failedAll.length} Failed Group(s) from All Lists`
+        `Hapus ${failedAll.length} Grup Gagal`,
+        `Remove ${failedAll.length} Failed`
       );
       bulkBtn.addEventListener("click", () => removeGroupsFromAllLists(failedAll.map((r) => r.url)));
-      resList.appendChild(bulkBtn);
+      bulkRow.appendChild(bulkBtn);
+      resList.appendChild(bulkRow);
     }
 
     for (const r of (progress.results || []).slice(-12).reverse()) {
@@ -2938,10 +2996,23 @@
 
   function openSettingsModal() {
     openModal(tr("btnSettings"), async (body) => {
-      const { shareButtonEnabled = true, keepComputerAwake = true } = await chrome.storage.local.get([
+      const {
+        shareButtonEnabled = true,
+        keepComputerAwake = true,
+        autoResumeOnStartup = true,
+        quietHours = { enabled: false, start: "23:00", end: "06:00" }
+      } = await chrome.storage.local.get([
         "shareButtonEnabled",
-        "keepComputerAwake"
+        "keepComputerAwake",
+        "autoResumeOnStartup",
+        "quietHours"
       ]);
+      const qh = {
+        enabled: Boolean(quietHours && quietHours.enabled),
+        start: (quietHours && quietHours.start) || "23:00",
+        end: (quietHours && quietHours.end) || "06:00"
+      };
+
       body.innerHTML = `
         <label class="list-item">
           <span>${escapeHtml(txt("Tampilkan tombol 'Share to groups' di Facebook", "Show 'Share to groups' button on Facebook posts"))}</span>
@@ -2951,6 +3022,26 @@
           <span>${escapeHtml(txt("Cegah komputer sleep sebelum jadwal jalan", "Keep computer awake before scheduled posts"))}</span>
           <input type="checkbox" id="setAwake" ${keepComputerAwake ? "checked" : ""} />
         </label>
+        <label class="list-item">
+          <span>${escapeHtml(txt("Lanjutkan kampanye otomatis saat Chrome dibuka kembali (setelah shutdown)", "Auto-resume interrupted campaign when Chrome reopens"))}</span>
+          <input type="checkbox" id="setAutoResume" ${autoResumeOnStartup ? "checked" : ""} />
+        </label>
+        <div class="card" style="margin-top: 8px;">
+          <label class="list-item" style="border:none;padding:0;margin-bottom:8px;">
+            <span><strong>${escapeHtml(txt("Jam Istirahat (Quiet Hours)", "Quiet Hours"))}</strong><br/><span class="muted-text">${escapeHtml(txt("Jeda otomatis saat jam sepi / tengah malam", "Pause posting automatically during quiet hours"))}</span></span>
+            <input type="checkbox" id="setQuietEnabled" ${qh.enabled ? "checked" : ""} />
+          </label>
+          <div class="inline-actions" id="quietTimeWrap" ${qh.enabled ? "" : "hidden"}>
+            <div class="field" style="flex:1;margin:0;">
+              <label for="setQuietStart">${escapeHtml(txt("Mulai istirahat", "Pause from"))}</label>
+              <input id="setQuietStart" class="input" type="time" value="${escapeHtml(qh.start)}" />
+            </div>
+            <div class="field" style="flex:1;margin:0;">
+              <label for="setQuietEnd">${escapeHtml(txt("Lanjut lagi pukul", "Resume at"))}</label>
+              <input id="setQuietEnd" class="input" type="time" value="${escapeHtml(qh.end)}" />
+            </div>
+          </div>
+        </div>
       `;
 
       body.querySelector("#setShareBtn").addEventListener("change", async (e) => {
@@ -2960,6 +3051,26 @@
       body.querySelector("#setAwake").addEventListener("change", async (e) => {
         await chrome.storage.local.set({ keepComputerAwake: e.target.checked });
       });
+      body.querySelector("#setAutoResume").addEventListener("change", async (e) => {
+        await chrome.storage.local.set({ autoResumeOnStartup: e.target.checked });
+        toast(txt("Pengaturan auto-resume disimpan.", "Auto-resume setting saved."));
+      });
+
+      const saveQuietHours = async () => {
+        const nextQh = {
+          enabled: body.querySelector("#setQuietEnabled").checked,
+          start: body.querySelector("#setQuietStart").value || "23:00",
+          end: body.querySelector("#setQuietEnd").value || "06:00"
+        };
+        body.querySelector("#quietTimeWrap").hidden = !nextQh.enabled;
+        await chrome.storage.local.set({ quietHours: nextQh });
+        toast(nextQh.enabled
+          ? txt(`Jam istirahat aktif (${nextQh.start} - ${nextQh.end}).`, `Quiet hours active (${nextQh.start} - ${nextQh.end}).`)
+          : txt("Jam istirahat dimatikan.", "Quiet hours disabled."));
+      };
+      body.querySelector("#setQuietEnabled").addEventListener("change", saveQuietHours);
+      body.querySelector("#setQuietStart").addEventListener("change", saveQuietHours);
+      body.querySelector("#setQuietEnd").addEventListener("change", saveQuietHours);
 
       const engBtn = document.createElement("button");
       engBtn.type = "button";

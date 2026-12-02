@@ -985,6 +985,41 @@ async function postSingleViaFastEngine(job) {
   return chrome.tabs.sendMessage(tabId, { action: "executeFastPost", job });
 }
 
+const FB_LIMIT_RE = /temporarily blocked|action blocked|you can'?t use this feature|limit how often|going too fast|checkpoint|suspended|account.*locked|dibatasi sementara|tidak dapat memposting|terlalu cepat|tindakan diblokir|blocked from posting|diblokir sementara/i;
+
+function isFacebookLimitError(errMsg) {
+  return FB_LIMIT_RE.test(String(errMsg || ""));
+}
+
+function getQuietHoursEndMs(quietHours, nowMs = Date.now()) {
+  if (!quietHours || !quietHours.enabled) return null;
+  const [sH, sM] = String(quietHours.start || "23:00").split(":").map((n) => Number(n) || 0);
+  const [eH, eM] = String(quietHours.end || "06:00").split(":").map((n) => Number(n) || 0);
+  const startMin = sH * 60 + sM;
+  const endMin = eH * 60 + eM;
+  if (startMin === endMin) return null;
+
+  const d = new Date(nowMs);
+  const curMin = d.getHours() * 60 + d.getMinutes();
+
+  if (startMin > endMin) {
+    // Overnight window, e.g. 23:00 -> 06:00
+    if (curMin >= startMin) {
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, eH, eM, 0, 0).getTime();
+    }
+    if (curMin < endMin) {
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate(), eH, eM, 0, 0).getTime();
+    }
+    return null;
+  }
+
+  // Same-day window, e.g. 12:00 -> 13:00
+  if (curMin >= startMin && curMin < endMin) {
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), eH, eM, 0, 0).getTime();
+  }
+  return null;
+}
+
 async function runCampaign(payload) {
   if (activeLoopRunning) {
     return { ok: false, error: "Another campaign is currently running." };
@@ -993,7 +1028,8 @@ async function runCampaign(payload) {
   activeLoopRunning = true;
   activeAbort = false;
 
-  const startedAt = Date.now();
+  const resume = payload.resumeFrom || null;
+  const startedAt = resume?.startedAt || Date.now();
   const seed = Math.floor(Math.random() * 100000);
   const post = payload.post || {};
   const delivery = payload.delivery || {};
@@ -1001,7 +1037,7 @@ async function runCampaign(payload) {
 
   const lic = await getLicenseState(false);
   const limits = self.RelayLicense.getLimits(lic);
-  if (groups.length > limits.maxGroupsPerCampaign) {
+  if (!resume && groups.length > limits.maxGroupsPerCampaign) {
     activeLoopRunning = false;
     return {
       ok: false,
@@ -1009,7 +1045,7 @@ async function runCampaign(payload) {
     };
   }
 
-  if (delivery.randomizeOrder) {
+  if (!resume && delivery.randomizeOrder) {
     for (let i = groups.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [groups[i], groups[j]] = [groups[j], groups[i]];
@@ -1019,26 +1055,49 @@ async function runCampaign(payload) {
   const progress = {
     startedAt,
     scheduleId: payload.scheduleId || null,
+    post,
+    delivery,
     state: "started",
-    total: groups.length,
-    done: 0,
-    successCount: 0,
-    pendingCount: 0,
-    failedCount: 0,
+    total: resume ? Number(resume.total) || groups.length : groups.length,
+    done: resume ? Number(resume.done) || 0 : 0,
+    successCount: resume ? Number(resume.successCount) || 0 : 0,
+    pendingCount: resume ? Number(resume.pendingCount) || 0 : 0,
+    failedCount: resume ? Number(resume.failedCount) || 0 : 0,
     currentGroup: null,
     nextPostAt: null,
-    results: []
+    results: resume && Array.isArray(resume.results) ? resume.results.slice() : []
   };
 
   await lsSet({
     isPostingInProgress: "started",
     _stopRequested: false,
     campaignProgress: progress,
-    postingStatus: `Starting campaign for ${groups.length} group(s)`
+    _activeCampaignCheckpoint: {
+      startedAt,
+      scheduleId: payload.scheduleId || null,
+      post,
+      delivery,
+      total: progress.total,
+      done: progress.done,
+      successCount: progress.successCount,
+      pendingCount: progress.pendingCount,
+      failedCount: progress.failedCount,
+      results: progress.results,
+      remainingGroups: groups.slice(),
+      savedAt: Date.now()
+    },
+    postingStatus: resume
+      ? `Melanjutkan kampanye (${progress.done}/${progress.total})...`
+      : `Starting campaign for ${groups.length} group(s)`
   });
-  await setToolbarBadge(formatBadgeProgress(0, groups.length), "#0066CC");
+  await setToolbarBadge(formatBadgeProgress(progress.done, progress.total), "#0066CC");
 
-  await engineLog(`Campaign started: ${groups.length} group(s) in ${delivery.postingMethod === "safe" ? "Safe" : "Fast"} mode.`, "info");
+  await engineLog(
+    resume
+      ? `Melanjutkan kampanye otomatis setelah restart: sisa ${groups.length} grup (${progress.done}/${progress.total}).`
+      : `Campaign started: ${groups.length} group(s) in ${delivery.postingMethod === "safe" ? "Safe" : "Fast"} mode.`,
+    "info"
+  );
 
   const versions = Array.isArray(post.versions)
     ? post.versions.filter((v) => String(v || "").trim().length > 0)
@@ -1063,10 +1122,14 @@ async function runCampaign(payload) {
       await getOrCreateEngineTab();
     }
 
+    let consecutiveFails = 0;
+
     for (let i = 0; i < groups.length; i++) {
-      // Check pause or stop before each group
+      // Check pause, stop, or Quiet Hours before each group
+      let loggedQuiet = false;
+      let lastQuietKeepAlive = Date.now();
       while (true) {
-        const flags = await lsGet(["isPostingInProgress", "_stopRequested"]);
+        const flags = await lsGet(["isPostingInProgress", "_stopRequested", "quietHours"]);
         if (activeAbort || flags._stopRequested || flags.isPostingInProgress === "stopped") {
           progress.state = "stopped";
           await engineLog("Campaign stopped by user.", "warn");
@@ -1077,6 +1140,27 @@ async function runCampaign(payload) {
           await lsSet({ campaignProgress: progress });
           await setToolbarBadge("II", "#B25000");
           await sleep(1000);
+          continue;
+        }
+        const quietEndMs = getQuietHoursEndMs(flags.quietHours, Date.now());
+        if (quietEndMs) {
+          progress.state = "paused";
+          progress.nextPostAt = quietEndMs;
+          const endTimeLabel = new Date(quietEndMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          await lsSet({
+            campaignProgress: progress,
+            postingStatus: `Jam istirahat aktif sampai ${endTimeLabel}`
+          });
+          await setToolbarBadge("ZZZ", "#5C5C60");
+          if (!loggedQuiet) {
+            loggedQuiet = true;
+            await engineLog(`Jam istirahat aktif. Kampanye dijeda otomatis sampai pukul ${endTimeLabel}.`, "info");
+          }
+          if (Date.now() - lastQuietKeepAlive >= 20000) {
+            lastQuietKeepAlive = Date.now();
+            chrome.runtime.getPlatformInfo().catch(() => {});
+          }
+          await sleep(2000);
           continue;
         }
         progress.state = "started";
@@ -1150,14 +1234,17 @@ async function runCampaign(payload) {
           : "failed";
 
       if (status === "success") {
+        consecutiveFails = 0;
         progress.successCount++;
         await recordTodayPost();
         await engineLog(`Posted to ${group.name || group.url}`, "success");
       } else if (status === "pending") {
+        consecutiveFails = 0;
         progress.pendingCount++;
         await recordTodayPost();
         await engineLog(`Pending admin approval in ${group.name || group.url}`, "warn");
       } else {
+        consecutiveFails++;
         progress.failedCount++;
         await engineLog(`Failed in ${group.name || group.url}: ${outcome?.error || "Unknown error"}`, "error");
       }
@@ -1178,8 +1265,48 @@ async function runCampaign(payload) {
         await enqueueDelayedComments(delayedComments, outcome.postId, group, seed + i * 31);
       }
 
-      await lsSet({ campaignProgress: progress });
+      // Persist checkpoint of remaining groups so PC shutdown/restart can auto-resume seamlessly
+      const remainingGroups = groups.slice(i + 1);
+      await lsSet({
+        campaignProgress: progress,
+        _activeCampaignCheckpoint: remainingGroups.length > 0
+          ? {
+              startedAt,
+              scheduleId: payload.scheduleId || null,
+              post,
+              delivery,
+              total: progress.total,
+              done: progress.done,
+              successCount: progress.successCount,
+              pendingCount: progress.pendingCount,
+              failedCount: progress.failedCount,
+              results: progress.results,
+              remainingGroups,
+              savedAt: Date.now()
+            }
+          : null
+      });
       await setToolbarBadge(formatBadgeProgress(progress.done, progress.total), "#0066CC");
+
+      // Auto-Stop Anti-Limit protection: halt immediately on Facebook block/limit or 4 consecutive failures
+      if (status === "failed" && isFacebookLimitError(outcome?.error)) {
+        progress.state = "stopped";
+        progress.stopReason = "limit_detected";
+        await engineLog(
+          `TERDETEKSI PEMBATASAN FACEBOOK (${outcome.error}). Kampanye dihentikan otomatis demi keamanan akun.`,
+          "error"
+        );
+        break;
+      }
+      if (consecutiveFails >= 4) {
+        progress.state = "stopped";
+        progress.stopReason = "consecutive_failures";
+        await engineLog(
+          "4 grup gagal berturut-turut. Kampanye dihentikan otomatis untuk melindungi akun.",
+          "error"
+        );
+        break;
+      }
 
       if (i < groups.length - 1) {
         const todayCount = await getPostsTodayCount();
@@ -1225,6 +1352,8 @@ async function runCampaign(payload) {
       finishedAt: Date.now(),
       textPreview: baseBody.replace(/<[^>]+>/g, " ").trim().slice(0, 140),
       method: delivery.postingMethod || "fast",
+      post,
+      delivery,
       counts: {
         total: progress.total,
         success: progress.successCount,
@@ -1237,6 +1366,7 @@ async function runCampaign(payload) {
     await lsSet({
       postHistory: nextHistory,
       campaignProgress: progress,
+      _activeCampaignCheckpoint: null,
       isPostingInProgress: "idle",
       postingStatus: "Idle"
     });
@@ -1457,8 +1587,20 @@ async function armNextScheduleAlarm() {
 }
 
 async function processDueSchedules() {
-  const { scheduledPosts = [], schedulerPaused = false } = await lsGet(["scheduledPosts", "schedulerPaused"]);
-  if (schedulerPaused || !Array.isArray(scheduledPosts) || !scheduledPosts.length) return;
+  const { scheduledPosts = [], schedulerPaused = false, _activeCampaignCheckpoint, autoResumeOnStartup = true } = await lsGet([
+    "scheduledPosts",
+    "schedulerPaused",
+    "_activeCampaignCheckpoint",
+    "autoResumeOnStartup"
+  ]);
+  const hasResumeCheckpoint = Boolean(
+    autoResumeOnStartup &&
+    _activeCampaignCheckpoint &&
+    Array.isArray(_activeCampaignCheckpoint.remainingGroups) &&
+    _activeCampaignCheckpoint.remainingGroups.length > 0
+  );
+  if (schedulerPaused && !hasResumeCheckpoint) return;
+  if (!hasResumeCheckpoint && (!Array.isArray(scheduledPosts) || !scheduledPosts.length)) return;
 
   const now = Date.now();
   const GRACE_MS = 15 * 60 * 1000;
@@ -1507,6 +1649,26 @@ async function processDueSchedules() {
   // Queued schedules stay safely in state="queued" and auto-start in runCampaign().finally!
   if (activeLoopRunning) {
     await armNextScheduleAlarm();
+    return;
+  }
+
+  // Respect Quiet Hours before launching any resumed checkpoint or queued schedule
+  const { quietHours } = await lsGet("quietHours");
+  const quietEndMs = getQuietHoursEndMs(quietHours, now);
+  if (quietEndMs) {
+    await chrome.alarms.create(SCHED_ALARM, { when: Math.max(now + 10000, quietEndMs) });
+    return;
+  }
+
+  // Resume interrupted campaign from PC shutdown/restart first if present
+  if (hasResumeCheckpoint) {
+    await runCampaign({
+      post: _activeCampaignCheckpoint.post,
+      delivery: _activeCampaignCheckpoint.delivery,
+      scheduleId: _activeCampaignCheckpoint.scheduleId || null,
+      groups: _activeCampaignCheckpoint.remainingGroups,
+      resumeFrom: _activeCampaignCheckpoint
+    });
     return;
   }
 
@@ -1582,12 +1744,21 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  const { isPostingInProgress } = await lsGet("isPostingInProgress");
+  const { isPostingInProgress, _activeCampaignCheckpoint, autoResumeOnStartup = true } = await lsGet([
+    "isPostingInProgress",
+    "_activeCampaignCheckpoint",
+    "autoResumeOnStartup"
+  ]);
   if (!activeLoopRunning && (isPostingInProgress === "started" || isPostingInProgress === "paused")) {
     await lsSet({ isPostingInProgress: "idle", postingStatus: "Idle" });
   }
   await healLegacyMissedRecurringSchedules();
-  await processDueSchedules();
+  // Give Chrome a few seconds after boot to stabilize network & cookies before auto-resuming
+  if (autoResumeOnStartup && _activeCampaignCheckpoint?.remainingGroups?.length) {
+    await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 8000 });
+  } else {
+    await processDueSchedules();
+  }
   await armNextCommentAlarm();
 });
 
@@ -1680,14 +1851,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (action === "stopPosting") {
       activeAbort = true;
-      await lsSet({ isPostingInProgress: "stopped", _stopRequested: true });
+      await lsSet({ isPostingInProgress: "stopped", _stopRequested: true, _activeCampaignCheckpoint: null });
       sendResponse({ ok: true });
       return;
     }
     if (action === "forceReset") {
       activeAbort = true;
       activeLoopRunning = false;
-      await lsSet({ isPostingInProgress: "idle", _stopRequested: false, postingStatus: "Idle" });
+      await lsSet({ isPostingInProgress: "idle", _stopRequested: false, _activeCampaignCheckpoint: null, postingStatus: "Idle" });
       sendResponse({ ok: true });
       return;
     }
