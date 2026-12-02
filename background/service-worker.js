@@ -351,6 +351,7 @@ async function extractTokensFromOpenFbTab(cUser, activeActor) {
           let uid = null;
           let lsd = "";
           let userName = null;
+          let userAvatar = null;
           let actorId = null;
 
           if (typeof window.require === "function") {
@@ -375,18 +376,40 @@ async function extractTokensFromOpenFbTab(cUser, activeActor) {
             } catch {}
           }
 
+          // Extract profile photo from live navigation bar SVG/IMG
+          const navProfileBtn = document.querySelector(
+            '[role="banner"] [aria-label*="Your profile"], [role="banner"] [aria-label*="Profil Anda"], [role="banner"] [aria-label*="Account"], [role="banner"] [aria-label*="Akun"]'
+          );
+          if (navProfileBtn) {
+            const svgImg = navProfileBtn.querySelector("image");
+            const rawHref = svgImg ? (svgImg.getAttribute("xlink:href") || svgImg.getAttribute("href")) : null;
+            const stdImg = navProfileBtn.querySelector("img");
+            if (rawHref && /^https?:\/\//i.test(rawHref)) userAvatar = rawHref;
+            else if (stdImg && /^https?:\/\//i.test(stdImg.src || "")) userAvatar = stdImg.src;
+          }
+
           if (!dtsg) {
             const inp = document.querySelector('input[name="fb_dtsg"]');
             if (inp && inp.value) dtsg = String(inp.value);
           }
-          if (!dtsg) {
-            const html = document.documentElement?.innerHTML || "";
+          const html = (!dtsg || !userAvatar) ? (document.documentElement?.innerHTML || "") : "";
+          if (!dtsg && html) {
             dtsg =
               html.match(/"DTSGInit(?:ial)?Data",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
               html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
               null;
           }
-          return { dtsg, uid, lsd, userName, actorId };
+          if (!userAvatar && html) {
+            const rawAv =
+              html.match(/"profile_picture":\s*\{\s*"uri":\s*"([^"]+)"/)?.[1] ||
+              html.match(/"square_profile_picture":\s*\{\s*"uri":\s*"([^"]+)"/)?.[1] ||
+              html.match(/"profilePicUrl"\s*:\s*"([^"]+)"/)?.[1] ||
+              null;
+            if (rawAv) {
+              userAvatar = rawAv.replace(/\\\//g, "/").replace(/\\u0026/g, "&").replace(/\\u003D/g, "=");
+            }
+          }
+          return { dtsg, uid, lsd, userName, userAvatar, actorId };
         } catch {
           return null;
         }
@@ -407,7 +430,7 @@ async function extractTokensFromOpenFbTab(cUser, activeActor) {
       rev: "1017506513",
       jazoest: "25" + jazoestSum,
       userName: data.userName || null,
-      userAvatar: null,
+      userAvatar: data.userAvatar || null,
       lastRefresh: Date.now()
     };
   } catch {
@@ -532,8 +555,20 @@ async function extractFbTokens(force = false) {
   }
 
   // Tier 1: Read live tokens directly from any open logged-in Facebook tab (most reliable in MV3)
+  let prevSession = null;
+  try {
+    const ss = await ssGet("fbSession");
+    prevSession = ss && ss.fbSession ? ss.fbSession : null;
+  } catch {}
+
   const tabTokens = await extractTokensFromOpenFbTab(cUser, activeActor);
   if (tabTokens && tabTokens.dtsg) {
+    if (!tabTokens.userAvatar && prevSession && String(prevSession.actorId) === String(tabTokens.actorId) && prevSession.userAvatar) {
+      tabTokens.userAvatar = prevSession.userAvatar;
+    }
+    if (!tabTokens.userName && prevSession && String(prevSession.actorId) === String(tabTokens.actorId) && prevSession.userName) {
+      tabTokens.userName = prevSession.userName;
+    }
     await ssSet({ fbSession: tabTokens });
     await lsSet({ _fbAuthState: "ok" });
     return tabTokens;
@@ -983,6 +1018,7 @@ async function runCampaign(payload) {
 
   const progress = {
     startedAt,
+    scheduleId: payload.scheduleId || null,
     state: "started",
     total: groups.length,
     done: 0,
@@ -1484,7 +1520,8 @@ async function processDueSchedules() {
     await runCampaign({
       post: dueItem.post,
       groups: dueItem.groups,
-      delivery: dueItem.delivery
+      delivery: dueItem.delivery,
+      scheduleId: dueItem.id
     });
     if (hasWaitingDue) {
       await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 5000 });
@@ -1746,7 +1783,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await lsSet({ scheduledPosts: nextList });
       await syncMissedSchedulesState(nextList);
       await armNextScheduleAlarm();
-      runCampaign({ post: item.post, groups: item.groups, delivery: item.delivery }).catch(() => {});
+      runCampaign({ post: item.post, groups: item.groups, delivery: item.delivery, scheduleId: item.id }).catch(() => {});
       sendResponse({ ok: true });
       return;
     }

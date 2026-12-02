@@ -565,6 +565,7 @@
     state.scheduledPosts = Array.isArray(data.scheduledPosts) ? data.scheduledPosts : [];
     state.schedulerPaused = Boolean(data.schedulerPaused);
     state.postHistory = Array.isArray(data.postHistory) ? data.postHistory : [];
+    state.activeCampaignProgress = data.campaignProgress || null;
 
     // Load media thumbnails from IndexedDB
     await refreshMediaThumbs();
@@ -638,7 +639,14 @@
       previewAuthor.textContent = st.name || tr("personalProfile");
       banner.hidden = true;
       if (st.avatar) {
-        avEl.innerHTML = `<img src="${st.avatar}" alt="" />`;
+        avEl.innerHTML = "";
+        const img = document.createElement("img");
+        img.src = st.avatar;
+        img.alt = "";
+        img.onerror = () => {
+          avEl.textContent = (st.name || "F")[0].toUpperCase();
+        };
+        avEl.appendChild(img);
       } else {
         avEl.textContent = (st.name || "F")[0].toUpperCase();
       }
@@ -1120,11 +1128,25 @@
       card.className = "card";
       const textSnippet = ((item.post?.versions && item.post.versions[0]) || item.post?.text || txt("(Postingan media)", "(Media post)")).slice(0, 90);
       const nextStr = item.nextRunAt ? new Date(item.nextRunAt).toLocaleString() : txt("Selesai", "Completed");
-      const statusLabel = item.state === "missed"
-        ? txt("Terlewat", "Missed")
-        : item.state === "done"
-          ? txt("Selesai", "Done")
-          : txt("Terjadwal", "Scheduled");
+      const activeProg = state.activeCampaignProgress;
+      const isRunningThis = Boolean(
+        activeProg &&
+        activeProg.scheduleId === item.id &&
+        (activeProg.state === "started" || activeProg.state === "paused")
+      );
+      const ranToday = Boolean(
+        item.lastRunAt &&
+        new Date(item.lastRunAt).toDateString() === new Date().toDateString()
+      );
+      const statusLabel = isRunningThis
+        ? txt("Sedang Berjalan", "Running")
+        : item.state === "missed"
+          ? txt("Terlewat", "Missed")
+          : item.state === "done"
+            ? txt("Sudah Dijalankan", "Completed")
+            : ranToday
+              ? txt("Sudah Jalan Hari Ini", "Ran Today")
+              : txt("Terjadwal", "Scheduled");
       const mediaCount = Array.isArray(item.post?.imageIds) ? item.post.imageIds.length : 0;
       const setCount = item.post?.imageSetsEnabled && Array.isArray(item.post?.imageSets) ? item.post.imageSets.length : 0;
       const mediaInfo = setCount
@@ -1138,6 +1160,9 @@
       const headerTitle = item.label
         ? `${item.label} · ${formatFreqLabel(item.schedule?.frequency)}`
         : `${formatFreqLabel(item.schedule?.frequency)} · ${groupTitle}`;
+      const lastRunStr = item.lastRunAt
+        ? new Date(item.lastRunAt).toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
+        : "";
 
       card.innerHTML = `
         <div class="card-row">
@@ -1146,6 +1171,7 @@
         </div>
         <p class="muted-text">${escapeHtml(groupTitle)} · ${escapeHtml(mediaInfo)} · ${escapeHtml(item.schedule?.time || "09:00")}</p>
         <p class="muted-text">${escapeHtml(textSnippet)}</p>
+        ${lastRunStr ? `<p class="muted-text">${txt("Terakhir dijalankan", "Last run")}: ${escapeHtml(lastRunStr)}</p>` : ""}
         <p class="muted-text">${txt("Jadwal berikutnya", "Next")}: ${escapeHtml(nextStr)}</p>
       `;
       const actions = document.createElement("div");
@@ -1155,8 +1181,16 @@
       const runBtn = document.createElement("button");
       runBtn.type = "button";
       runBtn.className = "btn-mini";
-      runBtn.textContent = tr("runNowBtn");
+      runBtn.textContent = isRunningThis
+        ? txt("Lihat Progres", "View Progress")
+        : (ranToday || item.state === "done")
+          ? txt("Jalankan Lagi", "Run Again")
+          : tr("runNowBtn");
       runBtn.addEventListener("click", async () => {
+        if (isRunningThis) {
+          switchTab("create");
+          return;
+        }
         const res = await chrome.runtime.sendMessage({ action: "runScheduledNow", id: item.id });
         if (res && !res.ok) {
           toast(res.error || txt("Tidak dapat menjalankan jadwal saat ini.", "Cannot start scheduled post now."));
@@ -3192,7 +3226,9 @@
   chrome.storage.onChanged.addListener(async (changes, area) => {
     if (area !== "local") return;
     if (changes.campaignProgress) {
+      state.activeCampaignProgress = changes.campaignProgress.newValue || null;
       renderProgressCard(changes.campaignProgress.newValue);
+      if (state.activeTab === "scheduled") renderQueueTab();
     }
     if (changes.relayDraft && changes.relayDraft.newValue) {
       const nextIds = changes.relayDraft.newValue.imageIds || [];
