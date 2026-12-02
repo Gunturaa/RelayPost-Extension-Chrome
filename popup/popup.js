@@ -1057,7 +1057,7 @@
   }
 
   function renderQueueBadge() {
-    const active = state.scheduledPosts.filter((s) => s && (s.state === "scheduled" || s.state === "missed"));
+    const active = state.scheduledPosts.filter((s) => s && (s.state === "scheduled" || s.state === "queued" || s.state === "missed"));
     const badge = document.getElementById("queueCountBadge");
     if (active.length) {
       badge.textContent = String(active.length);
@@ -1123,30 +1123,37 @@
     }
     emptyEl.hidden = true;
 
+    const queuedOrder = state.scheduledPosts
+      .filter((s) => s && s.state === "queued")
+      .sort((a, b) => (Number(a.queuedAt) || 0) - (Number(b.queuedAt) || 0))
+      .map((s) => s.id);
+    const activeProg = state.activeCampaignProgress;
+    const anyCampaignRunning = Boolean(
+      activeProg && (activeProg.state === "started" || activeProg.state === "paused")
+    );
+
     for (const item of state.scheduledPosts) {
       const card = document.createElement("div");
       card.className = "card";
       const textSnippet = ((item.post?.versions && item.post.versions[0]) || item.post?.text || txt("(Postingan media)", "(Media post)")).slice(0, 90);
       const nextStr = item.nextRunAt ? new Date(item.nextRunAt).toLocaleString() : txt("Selesai", "Completed");
-      const activeProg = state.activeCampaignProgress;
-      const isRunningThis = Boolean(
-        activeProg &&
-        activeProg.scheduleId === item.id &&
-        (activeProg.state === "started" || activeProg.state === "paused")
-      );
+      const isRunningThis = Boolean(anyCampaignRunning && activeProg.scheduleId === item.id);
+      const queuePos = item.state === "queued" ? queuedOrder.indexOf(item.id) + 1 : 0;
       const ranToday = Boolean(
         item.lastRunAt &&
         new Date(item.lastRunAt).toDateString() === new Date().toDateString()
       );
       const statusLabel = isRunningThis
         ? txt("Sedang Berjalan", "Running")
-        : item.state === "missed"
-          ? txt("Terlewat", "Missed")
-          : item.state === "done"
-            ? txt("Sudah Dijalankan", "Completed")
-            : ranToday
-              ? txt("Sudah Jalan Hari Ini", "Ran Today")
-              : txt("Terjadwal", "Scheduled");
+        : queuePos > 0
+          ? txt(`Dalam Antrean #${queuePos}`, `Queued #${queuePos}`)
+          : item.state === "missed"
+            ? txt("Terlewat", "Missed")
+            : item.state === "done"
+              ? txt("Sudah Dijalankan", "Completed")
+              : ranToday
+                ? txt("Sudah Jalan Hari Ini", "Ran Today")
+                : txt("Terjadwal", "Scheduled");
       const mediaCount = Array.isArray(item.post?.imageIds) ? item.post.imageIds.length : 0;
       const setCount = item.post?.imageSetsEnabled && Array.isArray(item.post?.imageSets) ? item.post.imageSets.length : 0;
       const mediaInfo = setCount
@@ -1163,16 +1170,22 @@
       const lastRunStr = item.lastRunAt
         ? new Date(item.lastRunAt).toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
         : "";
+      const waitMin = Number(item.delivery?.waitMinutes) || Number(state.delivery?.waitMinutes) || 3.5;
+      const modeLabel = item.delivery?.postingMethod === "safe"
+        ? txt("Simulasi", "Safe")
+        : txt("Latar Belakang", "Fast");
 
       card.innerHTML = `
         <div class="card-row">
           <strong>${escapeHtml(headerTitle)}</strong>
           <span class="chip">${escapeHtml(statusLabel)}</span>
         </div>
-        <p class="muted-text">${escapeHtml(groupTitle)} · ${escapeHtml(mediaInfo)} · ${escapeHtml(item.schedule?.time || "09:00")}</p>
+        <p class="muted-text">${escapeHtml(groupTitle)} · ${escapeHtml(mediaInfo)} · ${escapeHtml(item.schedule?.time || "09:00")} · ${txt(`Jeda ${waitMin} mnt`, `${waitMin}m gap`)} (${escapeHtml(modeLabel)})</p>
         <p class="muted-text">${escapeHtml(textSnippet)}</p>
         ${lastRunStr ? `<p class="muted-text">${txt("Terakhir dijalankan", "Last run")}: ${escapeHtml(lastRunStr)}</p>` : ""}
-        <p class="muted-text">${txt("Jadwal berikutnya", "Next")}: ${escapeHtml(nextStr)}</p>
+        <p class="muted-text">${queuePos > 0
+          ? txt("Menunggu giliran otomatis setelah kampanye aktif selesai.", "Waiting in queue; runs automatically after active campaign finishes.")
+          : `${txt("Jadwal berikutnya", "Next")}: ${escapeHtml(nextStr)}`}</p>
       `;
       const actions = document.createElement("div");
       actions.className = "inline-actions";
@@ -1183,17 +1196,30 @@
       runBtn.className = "btn-mini";
       runBtn.textContent = isRunningThis
         ? txt("Lihat Progres", "View Progress")
-        : (ranToday || item.state === "done")
-          ? txt("Jalankan Lagi", "Run Again")
-          : tr("runNowBtn");
+        : queuePos > 0
+          ? txt("Batal Antrean", "Cancel Queue")
+          : anyCampaignRunning
+            ? txt("+ Masuk Antrean", "+ Add to Queue")
+            : (ranToday || item.state === "done")
+              ? txt("Jalankan Lagi", "Run Again")
+              : tr("runNowBtn");
       runBtn.addEventListener("click", async () => {
         if (isRunningThis) {
           switchTab("create");
           return;
         }
+        if (queuePos > 0) {
+          await chrome.runtime.sendMessage({ action: "cancelQueuedSchedule", id: item.id });
+          toast(txt("Dikeluarkan dari antrean.", "Removed from queue."));
+          return;
+        }
         const res = await chrome.runtime.sendMessage({ action: "runScheduledNow", id: item.id });
         if (res && !res.ok) {
           toast(res.error || txt("Tidak dapat menjalankan jadwal saat ini.", "Cannot start scheduled post now."));
+          return;
+        }
+        if (res && res.queued) {
+          toast(txt("Masuk antrean! Akan jalan otomatis setelah kampanye aktif selesai.", "Queued! Will run automatically after the active campaign finishes."));
           return;
         }
         switchTab("create");
@@ -2433,6 +2459,10 @@
       let schedMediaIds = existingItem
         ? (Array.isArray(existingItem.post?.imageIds) ? existingItem.post.imageIds.slice() : [])
         : (fromStandalone ? [] : state.imageIds.slice());
+      const initDelivery = {
+        ...DEFAULT_DELIVERY,
+        ...(existingItem?.delivery || state.delivery || {})
+      };
 
       // Build group source options: Saved Collections + Current Composer Selection + Existing Item's Groups
       const groupOptions = [];
@@ -2522,6 +2552,19 @@
           <input id="schedTime" class="input" type="time" value="${escapeHtml(initSched.time || formatLocalTimeInput(defaultWhen))}" />
           <div class="inline-actions" id="quickTimeRow" style="margin-top:6px;flex-wrap:wrap;"></div>
         </div>
+        <div class="field">
+          <label for="schedMethod">${escapeHtml(txt("Cara Pengiriman Jadwal Ini", "Posting Method for This Schedule"))}</label>
+          <select id="schedMethod" class="select">
+            <option value="fast" ${initDelivery.postingMethod !== "safe" ? "selected" : ""}>${escapeHtml(txt("Latar Belakang (Lebih cepat & tanpa jendela terbuka)", "Fast Mode (Background Engine API)"))}</option>
+            <option value="safe" ${initDelivery.postingMethod === "safe" ? "selected" : ""}>${escapeHtml(txt("Simulasi Manusia (Membuka jendela grup & mengetik langsung)", "Safe Mode (Human-paced Facebook window)"))}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="schedWait">${escapeHtml(txt("Jeda antar grup (menit)", "Wait between groups (minutes)"))}</label>
+          <input id="schedWait" class="input" type="number" min="0.5" max="120" step="0.5" value="${escapeHtml(String(initDelivery.waitMinutes))}" />
+        </div>
+        <label class="list-item"><span>${escapeHtml(txt("Acak durasi jeda agar alami", "Randomize wait duration"))}</span><input type="checkbox" id="schedJitter" ${initDelivery.randomizeWait !== false ? "checked" : ""} /></label>
+        <label class="list-item"><span>${escapeHtml(txt("Acak urutan grup setiap kali jalan", "Randomize group order each run"))}</span><input type="checkbox" id="schedOrder" ${initDelivery.randomizeOrder ? "checked" : ""} /></label>
         <p class="muted-text">${escapeHtml(txt(
           "Jadwal berjalan otomatis setiap hari sesuai jam yang diatur selama Chrome terbuka. Jika terlewat saat laptop mati, jadwal harian tetap otomatis aktif untuk besok.",
           "Recurring schedules fire automatically while Chrome is open. If missed while asleep, daily/weekly schedules automatically stay armed for the next occurrence."
@@ -2701,6 +2744,15 @@
           imageIds: schedMediaIds.slice()
         };
 
+        const parsedWait = Number(body.querySelector("#schedWait").value);
+        const schedDelivery = {
+          ...initDelivery,
+          postingMethod: body.querySelector("#schedMethod").value === "safe" ? "safe" : "fast",
+          waitMinutes: Number.isFinite(parsedWait) && parsedWait >= 0.5 ? Math.min(120, parsedWait) : (Number(initDelivery.waitMinutes) || 3.5),
+          randomizeWait: Boolean(body.querySelector("#schedJitter").checked),
+          randomizeOrder: Boolean(body.querySelector("#schedOrder").checked)
+        };
+
         const res = await chrome.runtime.sendMessage({
           action: "schedulePost",
           id: isEdit ? existingItem.id : undefined,
@@ -2708,7 +2760,7 @@
           groupListName: chosenSource.name || "",
           post: postPayload,
           groups: chosenSource.groups,
-          delivery: existingItem?.delivery || state.delivery,
+          delivery: schedDelivery,
           schedule
         });
         if (!res || !res.ok) {

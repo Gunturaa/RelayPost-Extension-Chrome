@@ -1266,11 +1266,14 @@ async function runCampaign(payload) {
     await engineLog(`Campaign aborted: ${errMsg}`, "error");
     return { ok: false, error: errMsg, progress };
   } finally {
+    const wasStoppedByUser = progress.state === "stopped";
     activeLoopRunning = false;
-    // Immediately check if another scheduled campaign was queued while this one ran
-    setTimeout(() => {
-      processDueSchedules().catch(() => {});
-    }, 1500);
+    // Automatically start the next queued schedule once this campaign finishes normally
+    if (!wasStoppedByUser) {
+      setTimeout(() => {
+        processDueSchedules().catch(() => {});
+      }, 4000);
+    }
   }
 }
 
@@ -1460,17 +1463,18 @@ async function processDueSchedules() {
   const now = Date.now();
   const GRACE_MS = 15 * 60 * 1000;
   let missedCount = 0;
-  let dueItem = null;
-  let hasWaitingDue = false;
+  let mutated = false;
 
+  // Step 1: Promote any due scheduled items into a sequential FIFO queue ("queued")
+  // so they NEVER expire or get marked missed while waiting behind a long campaign (e.g. 25+ groups).
   const updated = scheduledPosts.map((item) => {
     if (!item || item.state !== "scheduled" || !item.nextRunAt) return item;
     if (item.nextRunAt <= now) {
-      if (now - item.nextRunAt > GRACE_MS) {
+      if (now - item.nextRunAt > GRACE_MS && !activeLoopRunning) {
         missedCount++;
+        mutated = true;
         const isRecurring = item.schedule && item.schedule.frequency && item.schedule.frequency !== "once";
         if (isRecurring) {
-          // Keep recurring schedules alive for their next occurrence instead of permanently killing them
           const nextTime = computeNextScheduleRun(item.schedule, now + 60000);
           return {
             ...item,
@@ -1481,8 +1485,12 @@ async function processDueSchedules() {
         }
         return { ...item, state: "missed", missedAt: now };
       }
-      if (!dueItem) dueItem = item;
-      else hasWaitingDue = true;
+      mutated = true;
+      return {
+        ...item,
+        state: "queued",
+        queuedAt: item.nextRunAt || now
+      };
     }
     return item;
   });
@@ -1491,23 +1499,32 @@ async function processDueSchedules() {
     await lsSet({ scheduledPosts: updated, _missedSchedules: { count: missedCount, at: now } });
     await chrome.action.setBadgeText({ text: String(missedCount) });
     await chrome.action.setBadgeBackgroundColor({ color: "#D95D24" });
+  } else if (mutated) {
+    await lsSet({ scheduledPosts: updated });
   }
 
-  if (dueItem && activeLoopRunning) {
-    // Another campaign is running: re-check in 60s instead of dropping this due schedule
-    await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 60000 });
+  // Step 2: If a campaign is already running, let it finish all its groups first.
+  // Queued schedules stay safely in state="queued" and auto-start in runCampaign().finally!
+  if (activeLoopRunning) {
+    await armNextScheduleAlarm();
     return;
   }
 
-  if (dueItem && !activeLoopRunning) {
-    const nextTime = dueItem.schedule.frequency === "once"
-      ? null
-      : computeNextScheduleRun(dueItem.schedule, now + 60000);
+  // Step 3: Pick the oldest queued item (FIFO) and run it alone
+  const queuedItems = updated
+    .filter((item) => item && item.state === "queued")
+    .sort((a, b) => (Number(a.queuedAt) || 0) - (Number(b.queuedAt) || 0));
+
+  const nextItem = queuedItems[0] || null;
+  if (nextItem) {
+    const isRecurring = nextItem.schedule && nextItem.schedule.frequency && nextItem.schedule.frequency !== "once";
+    const nextTime = isRecurring ? computeNextScheduleRun(nextItem.schedule, now + 60000) : null;
     const afterList = updated.map((item) =>
-      item.id === dueItem.id
+      item.id === nextItem.id
         ? {
             ...item,
             state: nextTime ? "scheduled" : "done",
+            queuedAt: null,
             lastRunAt: now,
             nextRunAt: nextTime
           }
@@ -1517,16 +1534,18 @@ async function processDueSchedules() {
     if (missedCount === 0) {
       await syncMissedSchedulesState(afterList);
     }
+    await engineLog(
+      `Memulai antrean jadwal: ${nextItem.label || nextItem.groupListName || nextItem.id} (${nextItem.groups?.length || 0} grup).`,
+      "info"
+    );
+    await armNextScheduleAlarm();
     await runCampaign({
-      post: dueItem.post,
-      groups: dueItem.groups,
-      delivery: dueItem.delivery,
-      scheduleId: dueItem.id
+      post: nextItem.post,
+      groups: nextItem.groups,
+      delivery: nextItem.delivery,
+      scheduleId: nextItem.id
     });
-    if (hasWaitingDue) {
-      await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 5000 });
-      return;
-    }
+    return;
   }
 
   await armNextScheduleAlarm();
@@ -1758,14 +1777,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
     if (action === "runScheduledNow") {
-      if (activeLoopRunning) {
-        sendResponse({ ok: false, error: "Kampanye lain sedang berjalan. Tunggu selesai atau hentikan dulu." });
-        return;
-      }
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
       const item = (Array.isArray(scheduledPosts) ? scheduledPosts : []).find((s) => s.id === message.id);
       if (!item) {
         sendResponse({ ok: false, error: "Scheduled item not found." });
+        return;
+      }
+      // If another campaign is currently running, place this schedule into the sequential FIFO queue!
+      if (activeLoopRunning) {
+        const queuedList = scheduledPosts.map((s) =>
+          s.id === item.id
+            ? { ...s, state: "queued", queuedAt: s.queuedAt || Date.now() }
+            : s
+        );
+        await lsSet({ scheduledPosts: queuedList });
+        await syncMissedSchedulesState(queuedList);
+        sendResponse({ ok: true, queued: true });
         return;
       }
       const isRecurring = item.schedule && item.schedule.frequency && item.schedule.frequency !== "once";
@@ -1775,6 +1802,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? {
               ...s,
               state: isRecurring && nextTime ? "scheduled" : "done",
+              queuedAt: null,
               lastRunAt: Date.now(),
               nextRunAt: nextTime
             }
@@ -1784,6 +1812,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await syncMissedSchedulesState(nextList);
       await armNextScheduleAlarm();
       runCampaign({ post: item.post, groups: item.groups, delivery: item.delivery, scheduleId: item.id }).catch(() => {});
+      sendResponse({ ok: true, queued: false });
+      return;
+    }
+    if (action === "cancelQueuedSchedule") {
+      const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const now = Date.now();
+      const nextList = (Array.isArray(scheduledPosts) ? scheduledPosts : []).map((s) => {
+        if (!s || s.id !== message.id || s.state !== "queued") return s;
+        const nextTime = computeNextScheduleRun(s.schedule, now + 60000);
+        return {
+          ...s,
+          state: nextTime ? "scheduled" : "done",
+          queuedAt: null,
+          nextRunAt: nextTime
+        };
+      });
+      await lsSet({ scheduledPosts: nextList });
+      await armNextScheduleAlarm();
       sendResponse({ ok: true });
       return;
     }
