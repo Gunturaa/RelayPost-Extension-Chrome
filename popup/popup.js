@@ -2994,6 +2994,172 @@
     });
   }
 
+  async function exportFullBackup() {
+    const keys = [
+      "relayDraft",
+      "relayGroupLists",
+      "joinedFacebookGroups",
+      "scheduledPosts",
+      "schedulerPaused",
+      "relayTemplates",
+      "relayWordSets",
+      "relayDelivery",
+      "quietHours",
+      "keepComputerAwake",
+      "autoResumeOnStartup",
+      "shareButtonEnabled",
+      "relayTheme",
+      "relayLang"
+    ];
+    const storageData = await chrome.storage.local.get(keys);
+
+    // Collect all media IDs referenced by draft, imageSets, comments, and scheduledPosts
+    const mediaIdSet = new Set();
+    const collectFromPost = (p) => {
+      if (!p || typeof p !== "object") return;
+      if (Array.isArray(p.imageIds)) p.imageIds.forEach((id) => id && mediaIdSet.add(id));
+      if (p.videoId) mediaIdSet.add(p.videoId);
+      if (Array.isArray(p.imageSets)) {
+        p.imageSets.forEach((s) => Array.isArray(s?.imageIds) && s.imageIds.forEach((id) => id && mediaIdSet.add(id)));
+      }
+      if (Array.isArray(p.comments)) {
+        p.comments.forEach((c) => c?.imageId && mediaIdSet.add(c.imageId));
+      }
+    };
+    collectFromPost(storageData.relayDraft);
+    if (Array.isArray(storageData.scheduledPosts)) {
+      storageData.scheduledPosts.forEach((s) => collectFromPost(s?.post));
+    }
+
+    const mediaAssets = [];
+    let skippedLarge = 0;
+    const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+    for (const id of mediaIdSet) {
+      try {
+        const rec = await window.RelayMediaDB.getMediaRecord(id);
+        if (!rec || !rec.blob) continue;
+        if (rec.blob.size > MAX_MEDIA_BYTES) {
+          skippedLarge++;
+          continue;
+        }
+        const dataUrl = await window.RelayMediaDB.blobToDataUrl(rec.blob);
+        mediaAssets.push({
+          key: id,
+          name: rec.name || "media",
+          type: rec.type || rec.blob.type || "image/jpeg",
+          size: rec.blob.size || 0,
+          createdAt: rec.createdAt || Date.now(),
+          dataUrl
+        });
+      } catch {
+        // Ignore unreadable media blob
+      }
+    }
+
+    const backup = {
+      format: "relaypost-backup",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      storage: storageData,
+      mediaAssets
+    };
+
+    const blob = new Blob([JSON.stringify(backup)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = formatLocalDateInput(new Date());
+    a.href = url;
+    a.download = `relaypost-backup-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 1200);
+
+    const listCount = Array.isArray(storageData.relayGroupLists) ? storageData.relayGroupLists.length : 0;
+    const schedCount = Array.isArray(storageData.scheduledPosts) ? storageData.scheduledPosts.length : 0;
+    toast(txt(
+      `Backup diunduh (${listCount} kelompok grup, ${schedCount} jadwal, ${mediaAssets.length} media${skippedLarge ? `, ${skippedLarge} file >20MB dilewati` : ""}).`,
+      `Backup downloaded (${listCount} group lists, ${schedCount} schedules, ${mediaAssets.length} media${skippedLarge ? `, ${skippedLarge} >20MB skipped` : ""}).`
+    ));
+  }
+
+  async function importFullBackup(file) {
+    const raw = await file.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(txt("File backup bukan JSON yang valid.", "Backup file is not valid JSON."));
+    }
+    if (!parsed || parsed.format !== "relaypost-backup" || !parsed.storage || typeof parsed.storage !== "object") {
+      throw new Error(txt("Format file backup RelayPost tidak dikenali.", "Unrecognized RelayPost backup file format."));
+    }
+
+    // 1. Restore media blobs into IndexedDB first
+    let restoredMedia = 0;
+    if (Array.isArray(parsed.mediaAssets)) {
+      for (const item of parsed.mediaAssets) {
+        if (!item || !item.key || !item.dataUrl) continue;
+        try {
+          const resp = await fetch(item.dataUrl);
+          const blob = await resp.blob();
+          await window.RelayMediaDB.saveMediaBlob(item.key, blob, {
+            name: item.name || "media",
+            type: item.type || blob.type || "image/jpeg",
+            size: blob.size || item.size || 0,
+            createdAt: item.createdAt || Date.now()
+          });
+          restoredMedia++;
+        } catch {
+          // Ignore single broken media asset
+        }
+      }
+    }
+
+    // 2. Restore whitelisted storage keys only (preserve license & FB session)
+    const allowedKeys = [
+      "relayDraft",
+      "relayGroupLists",
+      "joinedFacebookGroups",
+      "scheduledPosts",
+      "schedulerPaused",
+      "relayTemplates",
+      "relayWordSets",
+      "relayDelivery",
+      "quietHours",
+      "keepComputerAwake",
+      "autoResumeOnStartup",
+      "shareButtonEnabled",
+      "relayTheme",
+      "relayLang"
+    ];
+    const toWrite = {};
+    for (const k of allowedKeys) {
+      if (parsed.storage[k] !== undefined) {
+        toWrite[k] = parsed.storage[k];
+      }
+    }
+    await chrome.storage.local.set(toWrite);
+    await chrome.runtime.sendMessage({ action: "rearmScheduler" }).catch(() => {});
+
+    // 3. Reload popup UI state cleanly
+    state.imageThumbs = {};
+    await loadAllState();
+    applyLocale();
+    renderComposer();
+    renderQueueBadge();
+    if (state.activeTab === "scheduled") renderQueueTab();
+
+    const listCount = state.groupLists.length;
+    const schedCount = state.scheduledPosts.length;
+    toast(txt(
+      `Backup dipulihkan: ${listCount} kelompok grup, ${schedCount} jadwal, ${restoredMedia} media.`,
+      `Backup restored: ${listCount} group lists, ${schedCount} schedules, ${restoredMedia} media.`
+    ));
+  }
+
   function openSettingsModal() {
     openModal(tr("btnSettings"), async (body) => {
       const {
@@ -3071,6 +3237,54 @@
       body.querySelector("#setQuietEnabled").addEventListener("change", saveQuietHours);
       body.querySelector("#setQuietStart").addEventListener("change", saveQuietHours);
       body.querySelector("#setQuietEnd").addEventListener("change", saveQuietHours);
+
+      // Backup & Restore card (Groups, Captions, Templates, Schedules, Images, Settings)
+      const backupCard = document.createElement("div");
+      backupCard.className = "card";
+      backupCard.style.marginTop = "8px";
+      backupCard.innerHTML = `
+        <strong>${escapeHtml(txt("Backup & Pulihkan Data", "Backup & Restore Data"))}</strong>
+        <p class="muted-text" style="margin: 4px 0 10px;">${escapeHtml(txt(
+          "Simpan semua Kelompok Grup, jadwal, caption, template, foto/media, dan pengaturan ke 1 file .json agar aman saat ganti laptop atau install ulang Chrome.",
+          "Export all group lists, schedules, captions, templates, images, and settings to a single .json file."
+        ))}</p>
+        <div class="inline-actions">
+          <button type="button" class="btn-primary btn-sm" id="exportBackupBtn">${escapeHtml(txt("Unduh Backup (.json)", "Export Backup (.json)"))}</button>
+          <button type="button" class="btn-outline btn-sm" id="importBackupBtn">${escapeHtml(txt("Pulihkan Backup", "Restore Backup"))}</button>
+          <input type="file" id="importBackupFile" accept=".json,application/json" hidden />
+        </div>
+      `;
+      backupCard.querySelector("#exportBackupBtn").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = txt("Menyiapkan backup...", "Preparing backup...");
+        try {
+          await exportFullBackup();
+        } catch (err) {
+          toast(err?.message || txt("Gagal membuat backup.", "Failed to create backup."));
+        } finally {
+          btn.disabled = false;
+          btn.textContent = txt("Unduh Backup (.json)", "Export Backup (.json)");
+        }
+      });
+      const importInput = backupCard.querySelector("#importBackupFile");
+      backupCard.querySelector("#importBackupBtn").addEventListener("click", () => importInput.click());
+      importInput.addEventListener("change", async (e) => {
+        const file = e.target.files?.[0];
+        importInput.value = "";
+        if (!file) return;
+        if (!window.confirm(txt(
+          "Pulihkan backup ini? Daftar grup, jadwal, caption, template, dan pengaturan saat ini akan diganti dengan isi file backup.",
+          "Restore this backup? Current group lists, schedules, captions, templates, and settings will be replaced."
+        ))) return;
+        try {
+          await importFullBackup(file);
+          closeModal();
+        } catch (err) {
+          toast(err?.message || txt("Gagal memulihkan backup.", "Failed to restore backup."));
+        }
+      });
+      body.appendChild(backupCard);
 
       const engBtn = document.createElement("button");
       engBtn.type = "button";

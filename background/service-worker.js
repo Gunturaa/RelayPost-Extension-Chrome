@@ -1947,6 +1947,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, paused });
       return;
     }
+    if (action === "rearmScheduler") {
+      await healLegacyMissedRecurringSchedules();
+      const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const now = Date.now();
+      const refreshed = (Array.isArray(scheduledPosts) ? scheduledPosts : []).map((item) => {
+        if (!item || !item.schedule) return item;
+        if (item.state === "scheduled" && (!item.nextRunAt || item.nextRunAt <= now)) {
+          const nextTime = computeNextScheduleRun(item.schedule, now + 60000);
+          return { ...item, state: nextTime ? "scheduled" : "done", nextRunAt: nextTime };
+        }
+        return item;
+      });
+      await lsSet({ scheduledPosts: refreshed });
+      await syncMissedSchedulesState(refreshed);
+      await armNextScheduleAlarm();
+      sendResponse({ ok: true });
+      return;
+    }
     if (action === "runScheduledNow") {
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
       const item = (Array.isArray(scheduledPosts) ? scheduledPosts : []).find((s) => s.id === message.id);
