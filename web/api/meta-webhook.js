@@ -333,12 +333,19 @@ module.exports = async function handler(req, res) {
       }
     }
 
-    // TODO: Next phase — handle body.object === "whatsapp_business_account" when WA Business Cloud API is ready.
+    // TODO: Next phase - handle body.object === "whatsapp_business_account" when WA Business Cloud API is ready.
     return res.status(200).json({ ok: true, received: true });
   } catch (err) {
     return res.status(500).json({
       ok: false,
       error: err && err.message ? err.message : "Webhook processing error."
     });
+  }
+};
+
+// Disable default body parsing on Vercel so X-Hub-Signature-256 validates exact raw bytes.
+module.exports.config = {
+  api: {
+    bodyParser: false
   }
 };

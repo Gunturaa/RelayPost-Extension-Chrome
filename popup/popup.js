@@ -569,17 +569,29 @@
     // Load media thumbnails from IndexedDB
     await refreshMediaThumbs();
 
-    if (data._missedSchedules && data._missedSchedules.count > 0) {
-      const mb = document.getElementById("missedBanner");
-      document.getElementById("missedBannerText").textContent = txt(
-        `${data._missedSchedules.count} postingan terjadwal terlewat saat Chrome ditutup.`,
-        `${data._missedSchedules.count} scheduled post(s) missed while Chrome was closed or sleeping.`
-      );
-      mb.hidden = false;
-    }
+    renderMissedBanner(data._missedSchedules);
 
     if (data.campaignProgress && (data.isPostingInProgress === "started" || data.isPostingInProgress === "paused")) {
       renderProgressCard(data.campaignProgress);
+    }
+  }
+
+  function renderMissedBanner(missedData) {
+    const mb = document.getElementById("missedBanner");
+    if (!mb) return;
+    const count = Number(missedData && missedData.count) || 0;
+    const actualMissed = state.scheduledPosts.filter((s) => s && s.state === "missed").length;
+    if (count > 0 && actualMissed > 0) {
+      document.getElementById("missedBannerText").textContent = txt(
+        `${actualMissed} postingan terjadwal terlewat saat Chrome ditutup.`,
+        `${actualMissed} scheduled post(s) missed while Chrome was closed or sleeping.`
+      );
+      mb.hidden = false;
+    } else {
+      mb.hidden = true;
+      if (count > 0 && actualMissed === 0) {
+        chrome.runtime.sendMessage({ action: "clearMissedBadge" }).catch(() => {});
+      }
     }
   }
 
@@ -926,7 +938,9 @@
         rmBtn.innerHTML = window.RelayIcons.iconSvg("trash", { size: 12 });
         rmBtn.addEventListener("click", async () => {
           state.imageIds.splice(idx, 1);
-          await window.RelayMediaDB.deleteMediaBlob(id).catch(() => {});
+          if (!isMediaReferencedElsewhere(id)) {
+            await window.RelayMediaDB.deleteMediaBlob(id).catch(() => {});
+          }
           saveDraft();
           renderMediaList();
           renderPreview();
@@ -1045,6 +1059,46 @@
     }
   }
 
+  function formatLocalDateInput(d) {
+    const dt = d instanceof Date ? d : new Date(d);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const day = String(dt.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function formatLocalTimeInput(d) {
+    const dt = d instanceof Date ? d : new Date(d);
+    return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function isMediaReferencedElsewhere(mediaId) {
+    if (!mediaId) return false;
+    if (state.imageIds.includes(mediaId)) return true;
+    for (const s of state.imageSets) {
+      if (Array.isArray(s?.imageIds) && s.imageIds.includes(mediaId)) return true;
+    }
+    for (const c of state.comments) {
+      if (c?.imageId === mediaId) return true;
+    }
+    for (const sched of state.scheduledPosts) {
+      const p = sched?.post;
+      if (!p) continue;
+      if (Array.isArray(p.imageIds) && p.imageIds.includes(mediaId)) return true;
+      if (p.videoId === mediaId) return true;
+      if (Array.isArray(p.imageSets) && p.imageSets.some((s) => Array.isArray(s?.imageIds) && s.imageIds.includes(mediaId))) return true;
+      if (Array.isArray(p.comments) && p.comments.some((c) => c?.imageId === mediaId)) return true;
+    }
+    return false;
+  }
+
+  function formatFreqLabel(freq) {
+    if (freq === "daily") return txt("Setiap hari", "Daily");
+    if (freq === "weekly") return txt("Mingguan", "Weekly");
+    if (freq === "monthly") return txt("Bulanan", "Monthly");
+    return txt("Sekali", "Once");
+  }
+
   function renderQueueTab() {
     const listEl = document.getElementById("queueList");
     const emptyEl = document.getElementById("queueEmpty");
@@ -1071,13 +1125,28 @@
         : item.state === "done"
           ? txt("Selesai", "Done")
           : txt("Terjadwal", "Scheduled");
+      const mediaCount = Array.isArray(item.post?.imageIds) ? item.post.imageIds.length : 0;
+      const setCount = item.post?.imageSetsEnabled && Array.isArray(item.post?.imageSets) ? item.post.imageSets.length : 0;
+      const mediaInfo = setCount
+        ? `${setCount} ${txt("set foto", "photo set(s)")}`
+        : mediaCount
+          ? `${mediaCount} ${txt("media", "media")}`
+          : txt("Teks saja", "Text only");
+      const groupTitle = item.groupListName
+        ? `${item.groupListName} (${item.groups?.length || 0})`
+        : `${item.groups?.length || 0} ${txt("grup", "group(s)")}`;
+      const headerTitle = item.label
+        ? `${item.label} · ${formatFreqLabel(item.schedule?.frequency)}`
+        : `${formatFreqLabel(item.schedule?.frequency)} · ${groupTitle}`;
+
       card.innerHTML = `
         <div class="card-row">
-          <strong>${escapeHtml(item.schedule?.frequency || "once")} · ${item.groups?.length || 0} ${txt("grup", "group(s)")}</strong>
-          <span class="chip">${statusLabel}</span>
+          <strong>${escapeHtml(headerTitle)}</strong>
+          <span class="chip">${escapeHtml(statusLabel)}</span>
         </div>
+        <p class="muted-text">${escapeHtml(groupTitle)} · ${escapeHtml(mediaInfo)} · ${escapeHtml(item.schedule?.time || "09:00")}</p>
         <p class="muted-text">${escapeHtml(textSnippet)}</p>
-        <p class="muted-text">${txt("Jadwal", "Next")}: ${escapeHtml(nextStr)}</p>
+        <p class="muted-text">${txt("Jadwal berikutnya", "Next")}: ${escapeHtml(nextStr)}</p>
       `;
       const actions = document.createElement("div");
       actions.className = "inline-actions";
@@ -1088,9 +1157,32 @@
       runBtn.className = "btn-mini";
       runBtn.textContent = tr("runNowBtn");
       runBtn.addEventListener("click", async () => {
-        await chrome.runtime.sendMessage({ action: "runScheduledNow", id: item.id });
+        const res = await chrome.runtime.sendMessage({ action: "runScheduledNow", id: item.id });
+        if (res && !res.ok) {
+          toast(res.error || txt("Tidak dapat menjalankan jadwal saat ini.", "Cannot start scheduled post now."));
+          return;
+        }
         switchTab("create");
         toast(txt("Postingan terjadwal dimulai.", "Scheduled post started."));
+      });
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn-mini";
+      editBtn.textContent = txt("Edit", "Edit");
+      editBtn.addEventListener("click", () => openScheduleModal(item, true));
+
+      const dupBtn = document.createElement("button");
+      dupBtn.type = "button";
+      dupBtn.className = "btn-mini";
+      dupBtn.textContent = txt("Duplikat", "Duplicate");
+      dupBtn.addEventListener("click", () => {
+        const cloned = {
+          ...item,
+          id: null,
+          label: item.label ? `${item.label} (Salinan)` : ""
+        };
+        openScheduleModal(cloned, true);
       });
 
       const delBtn = document.createElement("button");
@@ -1104,9 +1196,54 @@
         renderQueueBadge();
       });
 
-      actions.append(runBtn, delBtn);
+      actions.append(runBtn, editBtn, dupBtn, delBtn);
       card.appendChild(actions);
       listEl.appendChild(card);
+    }
+  }
+
+  function normalizeGroupUrl(url) {
+    const m = String(url || "").match(/facebook\.com\/groups\/([^/?#\s]+)/i);
+    return m ? `https://www.facebook.com/groups/${m[1].toLowerCase()}/` : String(url || "").trim().toLowerCase();
+  }
+
+  async function removeGroupsFromAllLists(urls, labelHint = "") {
+    const urlSet = new Set((Array.isArray(urls) ? urls : [urls]).filter(Boolean).map(normalizeGroupUrl));
+    if (!urlSet.size) return;
+
+    const matchNotRemoved = (g) => g && !urlSet.has(normalizeGroupUrl(g.url));
+    state.selectedGroups = state.selectedGroups.filter(matchNotRemoved);
+    state.joinedGroups = state.joinedGroups.filter(matchNotRemoved);
+    state.groupLists = state.groupLists.map((list) => ({
+      ...list,
+      groups: Array.isArray(list.groups) ? list.groups.filter(matchNotRemoved) : []
+    }));
+    state.scheduledPosts = state.scheduledPosts.map((sched) => ({
+      ...sched,
+      groups: Array.isArray(sched.groups) ? sched.groups.filter(matchNotRemoved) : []
+    }));
+
+    await chrome.storage.local.set({
+      joinedFacebookGroups: state.joinedGroups,
+      relayGroupLists: state.groupLists,
+      scheduledPosts: state.scheduledPosts
+    });
+    saveDraft();
+    renderGroupSummary();
+    renderQueueBadge();
+    if (state.activeTab === "scheduled") renderQueueTab();
+    if (state.inHistory) renderHistoryView();
+
+    if (urlSet.size === 1) {
+      toast(txt(
+        `Grup "${labelHint || "terpilih"}" dihapus dari semua daftar & jadwal.`,
+        `Removed "${labelHint || "group"}" from all lists & schedules.`
+      ));
+    } else {
+      toast(txt(
+        `${urlSet.size} grup gagal dihapus dari semua daftar & jadwal.`,
+        `Removed ${urlSet.size} failed group(s) from all lists & schedules.`
+      ));
     }
   }
 
@@ -1130,6 +1267,7 @@
         });
         if (!groups.length && state.historyFilter !== "all") continue;
 
+        const failedInRun = (run.groups || []).filter((g) => g.status === "failed");
         const card = document.createElement("div");
         card.className = "card";
         card.innerHTML = `
@@ -1139,15 +1277,59 @@
           </div>
           <p class="muted-text">${escapeHtml(run.textPreview || txt("(Tanpa teks)", "(No text)"))}</p>
         `;
+        if (failedInRun.length) {
+          const cleanBtn = document.createElement("button");
+          cleanBtn.type = "button";
+          cleanBtn.className = "btn-mini";
+          cleanBtn.style.marginTop = "6px";
+          cleanBtn.textContent = txt(
+            `Hapus ${failedInRun.length} Grup Gagal dari Semua Daftar`,
+            `Remove ${failedInRun.length} Failed Group(s) from All Lists`
+          );
+          cleanBtn.addEventListener("click", () => removeGroupsFromAllLists(failedInRun.map((g) => g.url)));
+          card.appendChild(cleanBtn);
+        }
+
         const rows = document.createElement("div");
         rows.className = "progress-results";
         for (const g of groups) {
           const r = document.createElement("div");
           r.className = "res-row";
-          r.innerHTML = `
-            <span>${escapeHtml(g.name || g.url)}</span>
-            <span class="res-status-${g.status}">${g.status}${g.postUrl ? ` · <a href="${escapeHtml(g.postUrl)}" target="_blank" rel="noopener">${txt("Buka", "Open")}</a>` : ""}</span>
-          `;
+          const left = document.createElement("div");
+          left.style.flex = "1";
+          left.style.minWidth = "0";
+          const link = document.createElement("a");
+          link.href = g.url || "#";
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = g.name || g.url;
+          left.appendChild(link);
+          if (g.error) {
+            const errEl = document.createElement("div");
+            errEl.className = "muted-text";
+            errEl.style.fontSize = "11px";
+            errEl.textContent = g.error;
+            left.appendChild(errEl);
+          }
+
+          const right = document.createElement("div");
+          right.className = "inline-actions";
+          const statusSpan = document.createElement("span");
+          statusSpan.className = `res-status-${g.status}`;
+          statusSpan.innerHTML = `${escapeHtml(g.status)}${g.postUrl ? ` · <a href="${escapeHtml(g.postUrl)}" target="_blank" rel="noopener">${txt("Buka", "Open")}</a>` : ""}`;
+          right.appendChild(statusSpan);
+
+          if (g.status === "failed") {
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "btn-mini";
+            rmBtn.textContent = txt("Hapus", "Remove");
+            rmBtn.title = txt("Hapus grup ini dari semua daftar & jadwal", "Remove this group from all lists & schedules");
+            rmBtn.addEventListener("click", () => removeGroupsFromAllLists([g.url], g.name || g.url));
+            right.appendChild(rmBtn);
+          }
+
+          r.append(left, right);
           rows.appendChild(r);
         }
         card.appendChild(rows);
@@ -1157,24 +1339,65 @@
       const stats = new Map();
       for (const run of state.postHistory) {
         for (const g of run.groups || []) {
-          const cur = stats.get(g.url) || { name: g.name || g.url, url: g.url, ok: 0, fail: 0 };
+          const cur = stats.get(g.url) || { name: g.name || g.url, url: g.url, ok: 0, fail: 0, lastError: "" };
           if (g.status === "success" || g.status === "pending") cur.ok++;
-          else cur.fail++;
+          else {
+            cur.fail++;
+            if (g.error && !cur.lastError) cur.lastError = g.error;
+          }
           stats.set(g.url, cur);
         }
       }
-      for (const item of stats.values()) {
-        if (state.historyFilter === "failed" && item.fail === 0) continue;
-        if (state.historyFilter === "success" && item.ok === 0) continue;
+      const visibleItems = Array.from(stats.values()).filter((item) => {
+        if (state.historyFilter === "failed" && item.fail === 0) return false;
+        if (state.historyFilter === "success" && item.ok === 0) return false;
+        return true;
+      });
+      const failedVisible = visibleItems.filter((i) => i.fail > 0);
+      if (failedVisible.length && state.historyFilter === "failed") {
+        const bulkBar = document.createElement("div");
+        bulkBar.className = "inline-actions";
+        bulkBar.style.marginBottom = "8px";
+        const bulkBtn = document.createElement("button");
+        bulkBtn.type = "button";
+        bulkBtn.className = "btn-outline btn-sm";
+        bulkBtn.textContent = txt(
+          `Hapus Semua Grup Gagal (${failedVisible.length}) dari Daftar`,
+          `Remove All Failed Groups (${failedVisible.length}) from Lists`
+        );
+        bulkBtn.addEventListener("click", () => removeGroupsFromAllLists(failedVisible.map((i) => i.url)));
+        bulkBar.appendChild(bulkBtn);
+        listEl.appendChild(bulkBar);
+      }
+
+      for (const item of visibleItems) {
         const card = document.createElement("div");
         card.className = "list-item";
         card.innerHTML = `
-          <div>
+          <div style="min-width:0;flex:1;">
             <strong>${escapeHtml(item.name)}</strong>
             <div class="muted-text">${item.ok} ${txt("terkirim", "sent")}, ${item.fail} ${txt("gagal", "failed")}</div>
+            ${item.lastError ? `<div class="muted-text" style="font-size:11px;">${escapeHtml(item.lastError)}</div>` : ""}
           </div>
-          <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener" class="btn-mini">${txt("Buka", "Open")}</a>
         `;
+        const btns = document.createElement("div");
+        btns.className = "inline-actions";
+        const openA = document.createElement("a");
+        openA.href = item.url;
+        openA.target = "_blank";
+        openA.rel = "noopener";
+        openA.className = "btn-mini";
+        openA.textContent = txt("Buka", "Open");
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn-mini";
+        rmBtn.textContent = txt("Hapus", "Remove");
+        rmBtn.title = txt("Hapus grup ini dari semua daftar & jadwal", "Remove this group from all lists & schedules");
+        rmBtn.addEventListener("click", () => removeGroupsFromAllLists([item.url], item.name));
+
+        btns.append(openA, rmBtn);
+        card.appendChild(btns);
         listEl.appendChild(card);
       }
     }
@@ -1224,13 +1447,47 @@
 
     const resList = document.getElementById("progressGroupResults");
     resList.innerHTML = "";
+    const failedAll = (progress.results || []).filter((r) => r.status === "failed");
+    if (failedAll.length) {
+      const bulkBtn = document.createElement("button");
+      bulkBtn.type = "button";
+      bulkBtn.className = "btn-mini";
+      bulkBtn.style.marginBottom = "6px";
+      bulkBtn.textContent = txt(
+        `Hapus ${failedAll.length} Grup Gagal dari Semua Daftar`,
+        `Remove ${failedAll.length} Failed Group(s) from All Lists`
+      );
+      bulkBtn.addEventListener("click", () => removeGroupsFromAllLists(failedAll.map((r) => r.url)));
+      resList.appendChild(bulkBtn);
+    }
+
     for (const r of (progress.results || []).slice(-12).reverse()) {
       const row = document.createElement("div");
       row.className = "res-row";
-      row.innerHTML = `
-        <span>${escapeHtml(r.name || r.url)}</span>
-        <span class="res-status-${r.status}">${r.status}${r.error ? `: ${escapeHtml(r.error.slice(0, 40))}` : ""}</span>
-      `;
+      const nameLink = document.createElement("a");
+      nameLink.href = r.url || "#";
+      nameLink.target = "_blank";
+      nameLink.rel = "noopener";
+      nameLink.textContent = r.name || r.url;
+
+      const right = document.createElement("div");
+      right.className = "inline-actions";
+      const st = document.createElement("span");
+      st.className = `res-status-${r.status}`;
+      st.textContent = `${r.status}${r.error ? `: ${r.error.slice(0, 42)}` : ""}`;
+      right.appendChild(st);
+
+      if (r.status === "failed") {
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "btn-mini";
+        rmBtn.textContent = "×";
+        rmBtn.title = txt("Hapus grup ini dari semua daftar & jadwal", "Remove this group from all lists & schedules");
+        rmBtn.addEventListener("click", () => removeGroupsFromAllLists([r.url], r.name || r.url));
+        right.appendChild(rmBtn);
+      }
+
+      row.append(nameLink, right);
       resList.appendChild(row);
     }
   }
@@ -1633,6 +1890,12 @@
           toast(txt(`Kelompok "${list.name}" digabungkan (total ${state.selectedGroups.length} grup).`, `Merged "${list.name}" (${state.selectedGroups.length} groups total).`));
         });
 
+        const editGroupsBtn = document.createElement("button");
+        editGroupsBtn.type = "button";
+        editGroupsBtn.className = "btn-mini";
+        editGroupsBtn.textContent = txt("Edit Grup", "Edit Groups");
+        editGroupsBtn.addEventListener("click", () => openEditListGroupsModal(list));
+
         const renameBtn = document.createElement("button");
         renameBtn.type = "button";
         renameBtn.className = "btn-mini";
@@ -1663,10 +1926,65 @@
           openListsModal();
         });
 
-        btns.append(useBtn, mergeBtn, renameBtn, splitBtn, delBtn);
+        btns.append(useBtn, mergeBtn, editGroupsBtn, renameBtn, splitBtn, delBtn);
         row.appendChild(btns);
         body.appendChild(row);
       }
+    });
+  }
+
+  function openEditListGroupsModal(list) {
+    openModal(txt(`Isi Kelompok: ${list.name}`, `Groups in: ${list.name}`), (body) => {
+      const renderItems = () => {
+        body.innerHTML = "";
+        const backBtn = document.createElement("button");
+        backBtn.type = "button";
+        backBtn.className = "btn-outline btn-sm";
+        backBtn.style.marginBottom = "10px";
+        backBtn.textContent = txt("← Kembali ke Daftar Kelompok", "← Back to Collections");
+        backBtn.addEventListener("click", openListsModal);
+        body.appendChild(backBtn);
+
+        if (!list.groups.length) {
+          const p = document.createElement("p");
+          p.className = "muted-text";
+          p.textContent = txt("Kelompok ini sudah kosong.", "This collection is now empty.");
+          body.appendChild(p);
+          return;
+        }
+
+        const wrap = document.createElement("div");
+        wrap.className = "stack-list";
+        for (const g of list.groups) {
+          const row = document.createElement("div");
+          row.className = "list-item";
+          const link = document.createElement("a");
+          link.href = g.url;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = g.name || g.url;
+          link.style.flex = "1";
+          link.style.minWidth = "0";
+          link.style.wordBreak = "break-word";
+
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-mini";
+          rmBtn.textContent = txt("Hapus", "Remove");
+          rmBtn.addEventListener("click", async () => {
+            list.groups = list.groups.filter((x) => normalizeGroupUrl(x.url) !== normalizeGroupUrl(g.url));
+            await chrome.storage.local.set({ relayGroupLists: state.groupLists });
+            renderGroupSummary();
+            renderItems();
+            toast(txt(`"${g.name || g.url}" dihapus dari kelompok "${list.name}".`, `Removed "${g.name || g.url}" from "${list.name}".`));
+          });
+
+          row.append(link, rmBtn);
+          wrap.appendChild(row);
+        }
+        body.appendChild(wrap);
+      };
+      renderItems();
     });
   }
 
@@ -2053,57 +2371,210 @@
     });
   }
 
-  function openScheduleModal() {
-    if (!validateBeforePublish()) return;
-    openModal(txt("Jadwalkan Postingan", "Schedule Post"), (body) => {
-      const tomorrow = new Date(Date.now() + 3600 * 1000);
-      const defDate = tomorrow.toISOString().slice(0, 10);
-      const defTime = tomorrow.toTimeString().slice(0, 5);
+  function openScheduleModal(existingItem = null, fromStandalone = false) {
+    const isEdit = Boolean(existingItem && existingItem.id);
+    const isClone = Boolean(existingItem && !existingItem.id);
+    if (!fromStandalone && !existingItem && !validateBeforePublish()) return;
+
+    const modalTitle = isEdit
+      ? txt("Edit Jadwal Postingan", "Edit Scheduled Post")
+      : fromStandalone
+        ? txt("Tambah Jadwal Postingan Baru", "Add New Scheduled Post")
+        : txt("Jadwalkan Postingan", "Schedule Post");
+
+    openModal(modalTitle, (body) => {
+      const limits = getPlanLimits();
+      const defaultWhen = new Date(Date.now() + 3600 * 1000);
+      const initSched = existingItem?.schedule || {
+        frequency: "daily",
+        date: formatLocalDateInput(defaultWhen),
+        time: formatLocalTimeInput(defaultWhen),
+        daysOfWeek: [defaultWhen.getDay()],
+        daysOfMonth: [Math.min(28, defaultWhen.getDate())]
+      };
+
+      const initText = existingItem
+        ? ((existingItem.post?.versions && existingItem.post.versions[0]) || existingItem.post?.text || "")
+        : (fromStandalone ? "" : (state.versions[state.activeVersionIdx] || ""));
+      let schedMediaIds = existingItem
+        ? (Array.isArray(existingItem.post?.imageIds) ? existingItem.post.imageIds.slice() : [])
+        : (fromStandalone ? [] : state.imageIds.slice());
+
+      // Build group source options: Saved Collections + Current Composer Selection + Existing Item's Groups
+      const groupOptions = [];
+      if (existingItem && Array.isArray(existingItem.groups) && existingItem.groups.length) {
+        groupOptions.push({
+          key: "__existing__",
+          label: existingItem.groupListName
+            ? `${existingItem.groupListName} (${existingItem.groups.length} ${txt("grup", "groups")})`
+            : txt(`Grup jadwal ini (${existingItem.groups.length} grup)`, `Current schedule groups (${existingItem.groups.length})`),
+          name: existingItem.groupListName || "",
+          groups: existingItem.groups.slice()
+        });
+      }
+      if (state.selectedGroups.length) {
+        groupOptions.push({
+          key: "__selected__",
+          label: txt(`Grup terpilih di Composer (${state.selectedGroups.length} grup)`, `Currently selected in Composer (${state.selectedGroups.length})`),
+          name: "",
+          groups: state.selectedGroups.slice()
+        });
+      }
+      for (const list of state.groupLists) {
+        if (!Array.isArray(list.groups) || !list.groups.length) continue;
+        groupOptions.push({
+          key: `list:${list.id}`,
+          label: `${list.name} (${list.groups.length} ${txt("grup", "groups")})`,
+          name: list.name,
+          groups: list.groups.slice()
+        });
+      }
+
+      const initGroupKey = existingItem
+        ? "__existing__"
+        : (!fromStandalone && state.selectedGroups.length)
+          ? "__selected__"
+          : (groupOptions[0]?.key || "");
 
       body.innerHTML = `
         <div class="field">
-          <label for="schedFreq">${escapeHtml(txt("Frekuensi Pengulangan", "Repeat Frequency"))}</label>
-          <select id="schedFreq" class="select">
-            <option value="once">${escapeHtml(txt("Sekali saja", "Once"))}</option>
-            <option value="daily">${escapeHtml(txt("Setiap hari", "Daily"))}</option>
-            <option value="weekly">${escapeHtml(txt("Mingguan", "Weekly"))}</option>
-            <option value="monthly">${escapeHtml(txt("Bulanan", "Monthly"))}</option>
+          <label for="schedLabel">${escapeHtml(txt("Nama Jadwal (Opsional)", "Schedule Label (Optional)"))}</label>
+          <input id="schedLabel" class="input" type="text" value="${escapeHtml(existingItem?.label || "")}" placeholder="${escapeHtml(txt("Contoh: Promo Pagi - Produk A", "e.g. Morning Promo - Product A"))}" />
+        </div>
+        <div class="field">
+          <label for="schedGroupSource">${escapeHtml(txt("Kelompok / Daftar Grup Tujuan", "Target Group List"))}</label>
+          <select id="schedGroupSource" class="select">
+            ${groupOptions.length
+              ? groupOptions.map((o) => `<option value="${escapeHtml(o.key)}" ${o.key === initGroupKey ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("")
+              : `<option value="">${escapeHtml(txt("Belum ada kelompok grup (buat dulu di Langkah 1)", "No group lists yet (add in Step 1)")) }</option>`}
           </select>
         </div>
-        <div class="field" id="schedDateWrap">
-          <label for="schedDate">${escapeHtml(txt("Tanggal", "Date"))}</label>
-          <input id="schedDate" class="input" type="date" value="${defDate}" />
+        <div class="field">
+          <label for="schedPostText">${escapeHtml(txt("Teks Postingan (mendukung Spintax {A|B})", "Post Text (supports Spintax {A|B})")) }</label>
+          <textarea id="schedPostText" class="input" rows="4" placeholder="${escapeHtml(txt("Tulis teks khusus untuk jadwal ini...", "Write text specific to this schedule..."))}">${escapeHtml(initText)}</textarea>
         </div>
-        <div class="field" id="schedWeekWrap" hidden>
+        <div class="field">
+          <label for="schedMediaInput">${escapeHtml(txt("Aset Gambar / Video Khusus Jadwal Ini", "Media Assets for This Schedule"))}</label>
+          <input id="schedMediaInput" type="file" accept="image/*,video/*" multiple />
+          <p class="helper-note">${escapeHtml(txt(
+            `Maksimal ${limits.maxMediaPerPost} file. Aset tersimpan terpisah dan tidak ikut terhapus saat Anda mengubah draft utama.`,
+            `Up to ${limits.maxMediaPerPost} file(s). Stored independently from the main composer draft.`
+          ))}</p>
+          <div id="schedMediaPreview" class="stack-list" style="margin-top:6px;"></div>
+        </div>
+        <div class="field">
+          <label for="schedFreq">${escapeHtml(txt("Frekuensi Pengulangan", "Repeat Frequency"))}</label>
+          <select id="schedFreq" class="select">
+            <option value="daily" ${initSched.frequency === "daily" ? "selected" : ""}>${escapeHtml(txt("Setiap hari (Otomatis tiap hari)", "Daily (Runs automatically every day)")) }</option>
+            <option value="once" ${initSched.frequency === "once" ? "selected" : ""}>${escapeHtml(txt("Sekali saja", "Once"))}</option>
+            <option value="weekly" ${initSched.frequency === "weekly" ? "selected" : ""}>${escapeHtml(txt("Mingguan", "Weekly"))}</option>
+            <option value="monthly" ${initSched.frequency === "monthly" ? "selected" : ""}>${escapeHtml(txt("Bulanan", "Monthly"))}</option>
+          </select>
+        </div>
+        <div class="field" id="schedDateWrap" ${initSched.frequency !== "once" ? "hidden" : ""}>
+          <label for="schedDate">${escapeHtml(txt("Tanggal", "Date"))}</label>
+          <input id="schedDate" class="input" type="date" value="${escapeHtml(initSched.date || formatLocalDateInput(defaultWhen))}" />
+        </div>
+        <div class="field" id="schedWeekWrap" ${initSched.frequency !== "weekly" ? "hidden" : ""}>
           <label>${escapeHtml(txt("Pilih hari", "Days of week"))}</label>
           <div class="inline-actions" id="weekDaysRow"></div>
         </div>
-        <div class="field" id="schedMonthWrap" hidden>
+        <div class="field" id="schedMonthWrap" ${initSched.frequency !== "monthly" ? "hidden" : ""}>
           <label for="schedMonthDays">${escapeHtml(txt("Tanggal tiap bulan (1-28)", "Day of month (1-28)"))}</label>
-          <input id="schedMonthDays" class="input" type="number" min="1" max="28" value="${tomorrow.getDate()}" />
+          <input id="schedMonthDays" class="input" type="number" min="1" max="28" value="${escapeHtml(String((initSched.daysOfMonth && initSched.daysOfMonth[0]) || Math.min(28, defaultWhen.getDate())))}" />
         </div>
         <div class="field">
           <label for="schedTime">${escapeHtml(txt("Jam Mulai (waktu lokal)", "Start Time (local)"))}</label>
-          <input id="schedTime" class="input" type="time" value="${defTime}" />
+          <input id="schedTime" class="input" type="time" value="${escapeHtml(initSched.time || formatLocalTimeInput(defaultWhen))}" />
           <div class="inline-actions" id="quickTimeRow" style="margin-top:6px;flex-wrap:wrap;"></div>
         </div>
         <p class="muted-text">${escapeHtml(txt(
-          "Pastikan Chrome tetap terbuka agar postingan terjadwal berjalan tepat waktu.",
-          "Keep Chrome open and awake so scheduled campaigns fire on time."
+          "Jadwal berjalan otomatis setiap hari sesuai jam yang diatur selama Chrome terbuka. Jika terlewat saat laptop mati, jadwal harian tetap otomatis aktif untuk besok.",
+          "Recurring schedules fire automatically while Chrome is open. If missed while asleep, daily/weekly schedules automatically stay armed for the next occurrence."
         ))}</p>
       `;
+
+      const mediaPreviewEl = body.querySelector("#schedMediaPreview");
+      const mediaFileInput = body.querySelector("#schedMediaInput");
+
+      async function renderSchedMediaPreview() {
+        mediaPreviewEl.innerHTML = "";
+        if (!schedMediaIds.length) return;
+        for (let idx = 0; idx < schedMediaIds.length; idx++) {
+          const mid = schedMediaIds[idx];
+          const rec = await window.RelayMediaDB.getMediaRecord(mid).catch(() => null);
+          const row = document.createElement("div");
+          row.className = "list-item";
+          const left = document.createElement("div");
+          left.style.display = "flex";
+          left.style.alignItems = "center";
+          left.style.gap = "8px";
+
+          if (rec && rec.blob && String(rec.type || rec.blob.type || "").startsWith("image/")) {
+            const img = document.createElement("img");
+            img.src = await window.RelayMediaDB.blobToDataUrl(rec.blob);
+            img.alt = rec.name || "media";
+            img.style.width = "36px";
+            img.style.height = "36px";
+            img.style.objectFit = "cover";
+            img.style.borderRadius = "6px";
+            left.appendChild(img);
+          }
+          const nameSpan = document.createElement("span");
+          nameSpan.style.fontSize = "12px";
+          nameSpan.textContent = rec ? rec.name : txt("(Media tidak ditemukan)", "(Missing media)");
+          left.appendChild(nameSpan);
+
+          const rm = document.createElement("button");
+          rm.type = "button";
+          rm.className = "btn-mini";
+          rm.textContent = txt("Hapus", "Remove");
+          rm.addEventListener("click", () => {
+            schedMediaIds.splice(idx, 1);
+            renderSchedMediaPreview();
+          });
+
+          row.append(left, rm);
+          mediaPreviewEl.appendChild(row);
+        }
+      }
+      renderSchedMediaPreview();
+
+      mediaFileInput.addEventListener("change", async (e) => {
+        const files = Array.from(e.target.files || []);
+        if (!files.length) return;
+        for (const file of files) {
+          if (schedMediaIds.length >= limits.maxMediaPerPost) {
+            toast(txt(
+              `Batas maksimal ${limits.maxMediaPerPost} media per postingan tercapai.`,
+              `Maximum of ${limits.maxMediaPerPost} media file(s) per post reached.`
+            ));
+            break;
+          }
+          if (file.size > 100 * 1024 * 1024) {
+            toast(txt(`"${file.name}" melebihi batas 100 MB.`, `"${file.name}" exceeds 100 MB limit.`));
+            continue;
+          }
+          const key = `sched_${file.name}_${file.size}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          await window.RelayMediaDB.saveMediaBlob(key, file, { name: file.name, type: file.type, size: file.size });
+          schedMediaIds.push(key);
+        }
+        mediaFileInput.value = "";
+        renderSchedMediaPreview();
+      });
 
       const quickTimeRow = body.querySelector("#quickTimeRow");
       const timeSlots = [
         { label: txt("Pagi 08:00", "Morning 08:00"), val: "08:00" },
         { label: txt("Siang 12:15", "Noon 12:15"), val: "12:15" },
+        { label: txt("Sore 16:00", "Afternoon 16:00"), val: "16:00" },
         { label: txt("Malam 19:30", "Evening 19:30"), val: "19:30" }
       ];
       const timeInput = body.querySelector("#schedTime");
       for (const slot of timeSlots) {
         const sb = document.createElement("button");
         sb.type = "button";
-        sb.className = "ver-pill";
+        sb.className = "ver-pill" + (timeInput.value === slot.val ? " is-active" : "");
         sb.dataset.quickTime = slot.val;
         sb.textContent = slot.label;
         sb.addEventListener("click", () => {
@@ -2116,10 +2587,13 @@
 
       const weekRow = body.querySelector("#weekDaysRow");
       const dayLabels = isId() ? ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const activeDays = Array.isArray(initSched.daysOfWeek) && initSched.daysOfWeek.length
+        ? initSched.daysOfWeek
+        : [defaultWhen.getDay()];
       dayLabels.forEach((lbl, idx) => {
         const b = document.createElement("button");
         b.type = "button";
-        b.className = "ver-pill" + (idx === tomorrow.getDay() ? " is-active" : "");
+        b.className = "ver-pill" + (activeDays.includes(idx) ? " is-active" : "");
         b.dataset.day = String(idx);
         b.textContent = lbl;
         b.addEventListener("click", () => b.classList.toggle("is-active"));
@@ -2137,21 +2611,70 @@
       const saveBtn = document.createElement("button");
       saveBtn.type = "button";
       saveBtn.className = "btn-primary btn-sm";
-      saveBtn.textContent = txt("Simpan Jadwal", "Save Schedule");
+      saveBtn.textContent = isEdit ? txt("Simpan Perubahan", "Save Changes") : txt("Simpan Jadwal", "Save Schedule");
       saveBtn.addEventListener("click", async () => {
+        const chosenSourceKey = body.querySelector("#schedGroupSource").value;
+        const chosenSource = groupOptions.find((o) => o.key === chosenSourceKey);
+        if (!chosenSource || !chosenSource.groups.length) {
+          toast(txt("Pilih kelompok grup tujuan terlebih dahulu.", "Select a target group list first."));
+          return;
+        }
+        if (chosenSource.groups.length > limits.maxGroupsPerCampaign) {
+          toast(txt(
+            `Paket Gratis maksimal ${limits.maxGroupsPerCampaign} grup. Upgrade ke PRO untuk tanpa batas grup.`,
+            `Free plan supports up to ${limits.maxGroupsPerCampaign} groups. Upgrade to PRO for unlimited groups.`
+          ));
+          return;
+        }
+
+        const postText = body.querySelector("#schedPostText").value.trim();
+        if (!postText && !schedMediaIds.length) {
+          toast(txt("Isi teks postingan atau tambahkan minimal 1 gambar.", "Enter post text or attach at least 1 media file."));
+          return;
+        }
+
         const freq = freqSel.value;
+        const selectedDays = Array.from(weekRow.querySelectorAll(".is-active")).map((b) => Number(b.dataset.day));
+        if (freq === "weekly" && !selectedDays.length) {
+          toast(txt("Pilih minimal 1 hari untuk jadwal mingguan.", "Select at least 1 day for a weekly schedule."));
+          return;
+        }
+
         const schedule = {
           frequency: freq,
           date: body.querySelector("#schedDate").value,
           time: body.querySelector("#schedTime").value,
-          daysOfWeek: Array.from(weekRow.querySelectorAll(".is-active")).map((b) => Number(b.dataset.day)),
+          daysOfWeek: selectedDays,
           daysOfMonth: [Math.max(1, Math.min(28, Number(body.querySelector("#schedMonthDays").value) || 1))]
         };
+
+        const basePost = (!fromStandalone && !existingItem)
+          ? buildPostPayload()
+          : (existingItem?.post ? { ...existingItem.post } : {
+              background: BG_PRESETS[0],
+              imageSetsEnabled: false,
+              imageSets: [],
+              comments: [],
+              shareUrl: null
+            });
+
+        const postPayload = {
+          ...basePost,
+          text: postText,
+          versions: (!fromStandalone && !existingItem && state.versions.length >= 2)
+            ? state.versions.slice()
+            : [postText],
+          imageIds: schedMediaIds.slice()
+        };
+
         const res = await chrome.runtime.sendMessage({
           action: "schedulePost",
-          post: buildPostPayload(),
-          groups: state.selectedGroups,
-          delivery: state.delivery,
+          id: isEdit ? existingItem.id : undefined,
+          label: body.querySelector("#schedLabel").value.trim(),
+          groupListName: chosenSource.name || "",
+          post: postPayload,
+          groups: chosenSource.groups,
+          delivery: existingItem?.delivery || state.delivery,
           schedule
         });
         if (!res || !res.ok) {
@@ -2161,9 +2684,14 @@
         const { scheduledPosts = [] } = await chrome.storage.local.get("scheduledPosts");
         state.scheduledPosts = scheduledPosts;
         renderQueueBadge();
+        renderQueueTab();
         closeModal();
         switchTab("scheduled");
-        toast(txt("Postingan dijadwalkan.", "Post scheduled."));
+        toast(isEdit
+          ? txt("Jadwal berhasil diperbarui.", "Schedule updated.")
+          : isClone
+            ? txt("Jadwal baru hasil duplikat tersimpan.", "Duplicated schedule saved.")
+            : txt("Postingan dijadwalkan.", "Post scheduled."));
       });
       body.appendChild(saveBtn);
     });
@@ -2196,7 +2724,7 @@
   function openBulkScheduleCsvModal() {
     if (!requirePro(txt("Impor Massal Jadwal CSV", "Bulk Schedule CSV Import"))) return;
     openModal(txt("Impor Massal Jadwal dari CSV", "Bulk Import Schedules from CSV"), (body) => {
-      const nextDay = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const nextDay = formatLocalDateInput(new Date(Date.now() + 24 * 3600 * 1000));
       const intro = document.createElement("p");
       intro.className = "helper-note";
       intro.textContent = txt(
@@ -2425,7 +2953,7 @@
 
   async function publishCampaign() {
     if (!validateBeforePublish()) return;
-    await chrome.runtime.sendMessage({
+    const res = await chrome.runtime.sendMessage({
       action: "POST_PAYLOAD",
       payload: {
         post: buildPostPayload(),
@@ -2433,6 +2961,10 @@
         delivery: state.delivery
       }
     });
+    if (res && !res.ok) {
+      toast(res.error || txt("Kampanye lain sedang berjalan.", "Another campaign is currently running."));
+      return;
+    }
     toast(txt("Pengiriman dimulai!", "Campaign started."));
   }
 
@@ -2663,21 +3195,33 @@
       renderProgressCard(changes.campaignProgress.newValue);
     }
     if (changes.relayDraft && changes.relayDraft.newValue) {
-      state.imageIds = changes.relayDraft.newValue.imageIds || [];
-      await refreshMediaThumbs();
-      renderMediaList();
-      renderPreview();
+      const nextIds = changes.relayDraft.newValue.imageIds || [];
+      if (JSON.stringify(nextIds) !== JSON.stringify(state.imageIds)) {
+        state.imageIds = nextIds;
+        await refreshMediaThumbs();
+        renderMediaList();
+        renderPreview();
+      }
     }
     if (changes.scheduledPosts) {
       state.scheduledPosts = changes.scheduledPosts.newValue || [];
       renderQueueBadge();
       if (state.activeTab === "scheduled") renderQueueTab();
+      chrome.storage.local.get("_missedSchedules").then((d) => renderMissedBanner(d._missedSchedules));
+    }
+    if (changes._missedSchedules) {
+      renderMissedBanner(changes._missedSchedules.newValue);
     }
   });
 
   const licenseBtn = document.getElementById("licenseBtn");
   if (licenseBtn) {
     licenseBtn.addEventListener("click", () => openLicenseModal());
+  }
+
+  const addNewSchedBtn = document.getElementById("addNewScheduleBtn");
+  if (addNewSchedBtn) {
+    addNewSchedBtn.addEventListener("click", () => openScheduleModal(null, true));
   }
 
   const importSchedBtn = document.getElementById("importScheduleCsvBtn");

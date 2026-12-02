@@ -133,24 +133,39 @@
     }
   }
 
+  let timer = null;
+  let enabled = true;
+  const schedule = () => {
+    if (!enabled || timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (enabled) injectButtons();
+    }, 500);
+  };
+
+  const observer = new MutationObserver(schedule);
+
+  function startObserver() {
+    enabled = true;
+    observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    injectButtons();
+  }
+
   function removeButtons() {
+    enabled = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    observer.disconnect();
     document.querySelectorAll(`[${HOST_ATTR}]`).forEach((el) => el.remove());
     document.querySelectorAll("[data-relay-share-done]").forEach((el) => el.removeAttribute("data-relay-share-done"));
   }
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.action === "removeShareButtons") removeButtons();
+    if (msg && msg.action === "enableShareButtons") startObserver();
   });
 
-  let timer = null;
-  const schedule = () => {
-    if (timer) return;
-    timer = setTimeout(() => {
-      timer = null;
-      injectButtons();
-    }, 500);
-  };
-
-  new MutationObserver(schedule).observe(document.body || document.documentElement, { childList: true, subtree: true });
-  injectButtons();
+  startObserver();
 })();

@@ -42,8 +42,12 @@
   async function scanAllGroups() {
     let lastCount = 0;
     let stagnantRounds = 0;
-    for (let step = 0; step < 30; step++) {
+    for (let step = 0; step < 60; step++) {
       window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+      const mainContainer = document.querySelector('[role="main"]');
+      if (mainContainer && mainContainer.scrollHeight > mainContainer.clientHeight) {
+        mainContainer.scrollTop = mainContainer.scrollHeight;
+      }
       await sleep(1100);
       const current = extractGroupsFromDom();
       await chrome.storage.local.set({
@@ -56,7 +60,7 @@
 
       if (current.length === lastCount) {
         stagnantRounds++;
-        if (stagnantRounds >= 3) break;
+        if (stagnantRounds >= 4) break;
       } else {
         lastCount = current.length;
         stagnantRounds = 0;

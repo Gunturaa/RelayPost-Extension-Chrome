@@ -312,7 +312,10 @@
 
     const hasMedia = attachments.length > 0;
     const docId = hasMedia ? DOC_IDS.ComposerStoryCreateMutationMedia : DOC_IDS.ComposerStoryCreateMutation;
-    const plainText = String(job.text || "").replace(/<[^>]+>/g, "");
+    let plainText = String(job.text || "").replace(/<[^>]+>/g, "");
+    if (job.shareUrl && !plainText.includes(job.shareUrl)) {
+      plainText = plainText ? `${plainText}\n\n${job.shareUrl}` : String(job.shareUrl);
+    }
     const variables = {
       input: {
         actor_id: tokens.actorId,

@@ -12,6 +12,7 @@
   if (window.RelayIcons) window.RelayIcons.applyIcons(document);
 
   let curLang = "id";
+  let maxMediaLimit = 1;
   function tr(key, vars) {
     return window.RelayI18n ? window.RelayI18n.t(curLang, key, vars) : key;
   }
@@ -26,9 +27,16 @@
     closeBtn.textContent = tr("pickerCloseBtn");
   }
 
-  chrome.storage.local.get(["relayTheme", "relayLang"]).then(({ relayTheme = "light", relayLang }) => {
+  chrome.storage.local.get(["relayTheme", "relayLang", "relayLicense"]).then(({ relayTheme = "light", relayLang, relayLicense }) => {
     document.documentElement.dataset.theme = relayTheme === "dark" ? "dark" : "light";
     curLang = window.RelayI18n ? window.RelayI18n.getLang(relayLang) : "id";
+    const isPro = Boolean(
+      relayLicense &&
+      relayLicense.plan === "pro" &&
+      relayLicense.status === "active" &&
+      (!relayLicense.expiresAt || Date.parse(relayLicense.expiresAt) >= Date.now())
+    );
+    maxMediaLimit = isPro ? 10 : 1;
     applyPickerLocale();
   });
 
@@ -67,8 +75,13 @@
   function addFiles(files) {
     setStatus("");
     for (const f of files) {
-      if (selected.length >= 10) {
-        setStatus("Maximum of 10 media files reached.", "err");
+      if (selected.length >= maxMediaLimit) {
+        setStatus(
+          maxMediaLimit === 1
+            ? "Paket Gratis mendukung maksimal 1 foto. Upgrade ke PRO untuk hingga 10 foto/video."
+            : `Maksimal ${maxMediaLimit} file media tercapai.`,
+          "err"
+        );
         break;
       }
       if (f.size > 100 * 1024 * 1024) {
@@ -119,7 +132,7 @@
       await chrome.storage.local.set({
         relayDraft: {
           ...relayDraft,
-          imageIds: [...currentIds, ...ids].slice(0, 10)
+          imageIds: [...currentIds, ...ids].slice(0, maxMediaLimit)
         }
       });
       setStatus("Attached to post.", "ok");

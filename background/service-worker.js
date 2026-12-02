@@ -3,6 +3,7 @@ importScripts("../shared/spintax.js", "../shared/media-db.js", "../shared/licens
 const FB_TOKEN_TTL_MS = 14 * 60 * 1000;
 const SAFETY_DAILY_LIMIT = 200;
 const SCHED_ALARM = "__sched_wakeup";
+const SCHED_PREWAKE_ALARM = "__sched_prewake";
 const COMMENT_ALARM = "__comment_wakeup";
 
 const ENGINE_LOG_KEY = "relayEngineLogs";
@@ -205,6 +206,8 @@ async function checkGroupsHealth(groups) {
           results.push({ url, status: "archived", reason: "Archived" });
         } else if (/this content isn'?t available|konten ini tidak tersedia|halaman ini tidak tersedia/i.test(html)) {
           results.push({ url, status: "unavailable", reason: "Unavailable" });
+        } else if (/"viewer_join_state"\s*:\s*"CAN_JOIN"|"join_status"\s*:\s*"NOT_A_MEMBER"/i.test(html)) {
+          results.push({ url, status: "unavailable", reason: "Not a member" });
         } else {
           results.push({ url, status: "ok", reason: "Active" });
         }
@@ -322,7 +325,91 @@ function sleep(ms) {
 async function getFbCookie(name) {
   try {
     const c = await chrome.cookies.get({ url: "https://www.facebook.com/", name });
-    return c && c.value ? c.value : null;
+    if (c && c.value) return c.value;
+    const all = await chrome.cookies.getAll({ domain: "facebook.com", name });
+    const match = Array.isArray(all) ? all.find((item) => item && item.value) : null;
+    return match ? match.value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractTokensFromOpenFbTab(cUser, activeActor) {
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ["https://www.facebook.com/*", "https://web.facebook.com/*", "https://m.facebook.com/*"]
+    });
+    const fbTab = tabs.find((t) => typeof t.id === "number" && !t.url.includes("/login") && !t.url.includes("/checkpoint"));
+    if (!fbTab) return null;
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: fbTab.id },
+      world: "MAIN",
+      func: () => {
+        try {
+          let dtsg = null;
+          let uid = null;
+          let lsd = "";
+          let userName = null;
+          let actorId = null;
+
+          if (typeof window.require === "function") {
+            try {
+              const d = window.require("DTSGInitialData") || window.require("DTSGInitData");
+              if (d && d.token) dtsg = String(d.token);
+            } catch {}
+            try {
+              const u = window.require("CurrentUserInitialData");
+              if (u) {
+                if (u.USER_ID && u.USER_ID !== "0") uid = String(u.USER_ID);
+                if (u.NAME) userName = String(u.NAME);
+              }
+            } catch {}
+            try {
+              const l = window.require("LSD");
+              if (l && l.token) lsd = String(l.token);
+            } catch {}
+            try {
+              const a = window.require("ActorURIConfig") || window.require("CurrentEnvironment");
+              if (a && a.actorId) actorId = String(a.actorId);
+            } catch {}
+          }
+
+          if (!dtsg) {
+            const inp = document.querySelector('input[name="fb_dtsg"]');
+            if (inp && inp.value) dtsg = String(inp.value);
+          }
+          if (!dtsg) {
+            const html = document.documentElement?.innerHTML || "";
+            dtsg =
+              html.match(/"DTSGInit(?:ial)?Data",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+              html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
+              null;
+          }
+          return { dtsg, uid, lsd, userName, actorId };
+        } catch {
+          return null;
+        }
+      }
+    });
+
+    const data = results && results[0] && results[0].result;
+    if (!data || !data.dtsg) return null;
+    const uid = data.uid || cUser;
+    if (!uid) return null;
+    let jazoestSum = 0;
+    for (let i = 0; i < data.dtsg.length; i++) jazoestSum += data.dtsg.charCodeAt(i);
+    return {
+      dtsg: data.dtsg,
+      uid: String(uid),
+      actorId: activeActor || data.actorId || String(uid),
+      lsd: data.lsd || "",
+      rev: "1017506513",
+      jazoest: "25" + jazoestSum,
+      userName: data.userName || null,
+      userAvatar: null,
+      lastRefresh: Date.now()
+    };
   } catch {
     return null;
   }
@@ -360,9 +447,11 @@ function parseTokensFromHtml(html) {
 
   if (!dtsg) {
     dtsg =
-      html.match(/"DTSGInitialData",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+      html.match(/"DTSGInit(?:ial)?Data",\[\],\{"token":"([^"]+)"\}/)?.[1] ||
+      html.match(/"dtsg"\s*:\s*\{\s*"token"\s*:\s*"([^"]+)"/)?.[1] ||
       html.match(/"token":"([^"]+)","async_get_token"/)?.[1] ||
       html.match(/"fb_dtsg","([^"]+)"/)?.[1] ||
+      html.match(/name="fb_dtsg"\s+value="([^"]+)"/)?.[1] ||
       null;
   }
   if (!uid) {
@@ -442,7 +531,19 @@ async function extractFbTokens(force = false) {
     return null;
   }
 
-  const urls = ["https://www.facebook.com/", "https://www.facebook.com/settings"];
+  // Tier 1: Read live tokens directly from any open logged-in Facebook tab (most reliable in MV3)
+  const tabTokens = await extractTokensFromOpenFbTab(cUser, activeActor);
+  if (tabTokens && tabTokens.dtsg) {
+    await ssSet({ fbSession: tabTokens });
+    await lsSet({ _fbAuthState: "ok" });
+    return tabTokens;
+  }
+
+  const urls = [
+    "https://www.facebook.com/",
+    "https://web.facebook.com/",
+    "https://www.facebook.com/settings"
+  ];
   for (const url of urls) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
@@ -513,6 +614,7 @@ async function extractFbTokens(force = false) {
 
 async function getFbStatus() {
   const cUser = await getFbCookie("c_user");
+  const xsCookie = await getFbCookie("xs");
   const iUser = await getFbCookie("i_user");
   const session = await extractFbTokens(false);
   const { _fbAuthState, _managedProfiles = [] } = await lsGet(["_fbAuthState", "_managedProfiles"]);
@@ -520,14 +622,16 @@ async function getFbStatus() {
   const activePage = Array.isArray(_managedProfiles)
     ? _managedProfiles.find((p) => String(p.id) === String(activeId))
     : null;
+  const cookieLoggedIn = Boolean(cUser && xsCookie);
 
   return {
-    signedIn: Boolean(cUser && session && session.dtsg),
-    authState: cUser ? (_fbAuthState || "ok") : "signed_out",
+    signedIn: Boolean((cUser && session && session.dtsg) || cookieLoggedIn),
+    hasFastTokens: Boolean(session && session.dtsg),
+    authState: cookieLoggedIn ? (_fbAuthState === "checkpoint_required" ? "checkpoint_required" : "ok") : "signed_out",
     uid: cUser || null,
     actorId: activeId,
     isPage: Boolean(iUser && iUser !== cUser),
-    name: activePage ? activePage.name : (session?.userName || (cUser ? `Facebook User (${cUser})` : null)),
+    name: activePage ? activePage.name : (session?.userName || (cUser ? `Akun Facebook (${cUser})` : null)),
     avatar: activePage ? activePage.avatar : (session?.userAvatar || null),
     profiles: _managedProfiles
   };
@@ -618,13 +722,22 @@ async function collectJoinedGroups() {
       throw new Error(result?.error || "Group scan returned no data.");
     }
 
-    const groups = Array.isArray(result.groups) ? result.groups : [];
+    const scanned = Array.isArray(result.groups) ? result.groups : [];
+    const { joinedFacebookGroups: existingGroups = [] } = await lsGet("joinedFacebookGroups");
+    const mergedMap = new Map();
+    for (const g of Array.isArray(existingGroups) ? existingGroups : []) {
+      if (g && g.url) mergedMap.set(String(g.url).toLowerCase(), g);
+    }
+    for (const g of scanned) {
+      if (g && g.url) mergedMap.set(String(g.url).toLowerCase(), g);
+    }
+    const groups = Array.from(mergedMap.values());
     await lsSet({
       joinedFacebookGroups: groups,
       joinedFacebookGroupsAt: Date.now(),
-      _groupScanProgress: { scanning: false, found: groups.length, status: "Complete" }
+      _groupScanProgress: { scanning: false, found: scanned.length, status: "Complete" }
     });
-    await engineLog(`Synced ${groups.length} joined Facebook groups.`, "success");
+    await engineLog(`Synced ${scanned.length} joined Facebook groups (${groups.length} total saved).`, "success");
     return { ok: true, groups };
   } catch (err) {
     const msg = err?.message || "Failed to scan Facebook groups.";
@@ -791,6 +904,47 @@ async function postSingleViaSafeDom(job) {
   }
 }
 
+async function jobHasVideoMedia(imageIds, videoId) {
+  if (videoId) return true;
+  if (!Array.isArray(imageIds) || !imageIds.length) return false;
+  for (const id of imageIds) {
+    try {
+      const rec = await self.RelayMediaDB.getMediaRecord(id);
+      const mime = String(rec?.type || rec?.blob?.type || "").toLowerCase();
+      if (mime.startsWith("video/")) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+async function cleanupOrphanMediaIds(candidateIds) {
+  if (!Array.isArray(candidateIds) || !candidateIds.length) return;
+  const { relayDraft = {}, scheduledPosts = [] } = await lsGet(["relayDraft", "scheduledPosts"]);
+  const inUse = new Set();
+  const collect = (post) => {
+    if (!post || typeof post !== "object") return;
+    if (Array.isArray(post.imageIds)) post.imageIds.forEach((id) => inUse.add(id));
+    if (post.videoId) inUse.add(post.videoId);
+    if (Array.isArray(post.imageSets)) {
+      post.imageSets.forEach((s) => Array.isArray(s?.imageIds) && s.imageIds.forEach((id) => inUse.add(id)));
+    }
+    if (Array.isArray(post.comments)) {
+      post.comments.forEach((c) => c?.imageId && inUse.add(c.imageId));
+    }
+  };
+  collect(relayDraft);
+  if (Array.isArray(scheduledPosts)) {
+    scheduledPosts.forEach((s) => collect(s?.post));
+  }
+  for (const id of candidateIds) {
+    if (id && !inUse.has(id)) {
+      await self.RelayMediaDB.deleteMediaBlob(id).catch(() => {});
+    }
+  }
+}
+
 async function postSingleViaFastEngine(job) {
   const tabId = await getOrCreateEngineTab();
   return chrome.tabs.sendMessage(tabId, { action: "executeFastPost", job });
@@ -859,12 +1013,17 @@ async function runCampaign(payload) {
   const delayedComments = comments.filter((c) => Number(c.delayMinutes) > 0 && (c.text || c.imageId));
 
   try {
+    const cUser = await getFbCookie("c_user");
     const tokens = await extractFbTokens(false);
-    if (!tokens) {
-      throw new Error("Facebook session unavailable. Sign in to Facebook and retry.");
+    if (!tokens && !cUser) {
+      throw new Error("Facebook belum login. Masuk ke facebook.com di Chrome lalu coba lagi.");
+    }
+    if (!tokens && delivery.postingMethod !== "safe") {
+      await engineLog("Token Fast Mode belum terbaca dari latar belakang, otomatis memakai mode Simulasi Manusia.", "warn");
     }
 
-    if (delivery.postingMethod !== "safe") {
+    const effectiveMethod = (!tokens || delivery.postingMethod === "safe") ? "safe" : "fast";
+    if (effectiveMethod !== "safe") {
       await getOrCreateEngineTab();
     }
 
@@ -890,6 +1049,20 @@ async function runCampaign(payload) {
       }
 
       if (progress.state === "stopped") break;
+
+      // Enforce daily safety cap so accounts are protected during large/multi-schedule runs
+      const currentTodayCount = await getPostsTodayCount();
+      if (currentTodayCount >= SAFETY_DAILY_LIMIT) {
+        progress.state = "stopped";
+        await engineLog(
+          `Batas aman harian (${SAFETY_DAILY_LIMIT} post/hari) tercapai. Kampanye dihentikan otomatis untuk menjaga akun.`,
+          "warn"
+        );
+        break;
+      }
+
+      // Refresh Facebook tokens automatically during long (>14 min) campaigns
+      const activeTokens = (await extractFbTokens(false)) || tokens;
 
       const group = groups[i];
       progress.currentGroup = group;
@@ -918,12 +1091,16 @@ async function runCampaign(payload) {
         commentText: expandedComment,
         commentImageId: inlineComment ? inlineComment.imageId || null : null,
         humanLevel: Number(delivery.humanLevel ?? 2),
-        tokens
+        tokens: activeTokens
       };
 
       let outcome;
       try {
-        outcome = delivery.postingMethod === "safe"
+        const useSafe = effectiveMethod === "safe" || !activeTokens || await jobHasVideoMedia(job.imageIds, job.videoId);
+        if (useSafe && delivery.postingMethod !== "safe" && activeTokens) {
+          await engineLog(`Video terdeteksi untuk ${group.name || group.url}, otomatis memakai mode Simulasi Manusia.`, "info");
+        }
+        outcome = useSafe
           ? await postSingleViaSafeDom(job)
           : await postSingleViaFastEngine(job);
       } catch (err) {
@@ -976,6 +1153,7 @@ async function runCampaign(payload) {
       await setToolbarBadge(formatBadgeProgress(progress.done, progress.total), "#0066CC");
 
         const waitEnd = Date.now() + waitMs;
+        let lastKeepAlive = Date.now();
         while (Date.now() < waitEnd) {
           const flags = await lsGet(["isPostingInProgress", "_stopRequested"]);
           if (activeAbort || flags._stopRequested || flags.isPostingInProgress === "stopped") {
@@ -985,6 +1163,11 @@ async function runCampaign(payload) {
           if (flags.isPostingInProgress === "paused") {
             await sleep(800);
             continue;
+          }
+          // Keep MV3 service worker awake across long multi-minute delays
+          if (Date.now() - lastKeepAlive >= 20000) {
+            lastKeepAlive = Date.now();
+            chrome.runtime.getPlatformInfo().catch(() => {});
           }
           await sleep(Math.min(1000, waitEnd - Date.now()));
         }
@@ -1048,6 +1231,10 @@ async function runCampaign(payload) {
     return { ok: false, error: errMsg, progress };
   } finally {
     activeLoopRunning = false;
+    // Immediately check if another scheduled campaign was queued while this one ran
+    setTimeout(() => {
+      processDueSchedules().catch(() => {});
+    }, 1500);
   }
 }
 
@@ -1158,6 +1345,35 @@ function computeNextScheduleRun(schedule, fromMs = Date.now()) {
   return null;
 }
 
+async function syncMissedSchedulesState(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const remainingMissed = arr.filter((s) => s && s.state === "missed").length;
+  await lsSet({ _missedSchedules: { count: remainingMissed, at: Date.now() } });
+  if (remainingMissed === 0) {
+    await chrome.action.setBadgeText({ text: "" }).catch(() => {});
+  }
+}
+
+async function healLegacyMissedRecurringSchedules() {
+  const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+  if (!Array.isArray(scheduledPosts) || !scheduledPosts.length) return;
+  let changed = false;
+  const now = Date.now();
+  const healed = scheduledPosts.map((item) => {
+    if (!item || item.state !== "missed") return item;
+    const isRecurring = item.schedule && item.schedule.frequency && item.schedule.frequency !== "once";
+    if (!isRecurring) return item;
+    const nextTime = computeNextScheduleRun(item.schedule, now + 60000);
+    if (!nextTime) return item;
+    changed = true;
+    return { ...item, state: "scheduled", nextRunAt: nextTime };
+  });
+  if (changed) {
+    await lsSet({ scheduledPosts: healed });
+    await syncMissedSchedulesState(healed);
+  }
+}
+
 async function armNextScheduleAlarm() {
   const { scheduledPosts = [], schedulerPaused = false, keepComputerAwake = true } = await lsGet([
     "scheduledPosts",
@@ -1167,6 +1383,7 @@ async function armNextScheduleAlarm() {
 
   if (schedulerPaused) {
     await chrome.alarms.clear(SCHED_ALARM);
+    await chrome.alarms.clear(SCHED_PREWAKE_ALARM);
     chrome.power.releaseKeepAwake();
     return;
   }
@@ -1176,17 +1393,27 @@ async function armNextScheduleAlarm() {
   );
   if (!active.length) {
     await chrome.alarms.clear(SCHED_ALARM);
+    await chrome.alarms.clear(SCHED_PREWAKE_ALARM);
     chrome.power.releaseKeepAwake();
     return;
   }
 
+  const now = Date.now();
   const soonest = Math.min(...active.map((s) => s.nextRunAt));
-  await chrome.alarms.create(SCHED_ALARM, { when: Math.max(Date.now() + 5000, soonest) });
+  await chrome.alarms.create(SCHED_ALARM, { when: Math.max(now + 5000, soonest) });
 
-  if (keepComputerAwake && soonest - Date.now() <= 60 * 60 * 1000) {
+  if (keepComputerAwake && soonest - now <= 60 * 60 * 1000) {
     chrome.power.requestKeepAwake("system");
+    await chrome.alarms.clear(SCHED_PREWAKE_ALARM);
   } else {
     chrome.power.releaseKeepAwake();
+    if (keepComputerAwake && soonest - now > 60 * 60 * 1000) {
+      await chrome.alarms.create(SCHED_PREWAKE_ALARM, {
+        when: Math.max(now + 60000, soonest - 55 * 60 * 1000)
+      });
+    } else {
+      await chrome.alarms.clear(SCHED_PREWAKE_ALARM);
+    }
   }
 }
 
@@ -1198,14 +1425,28 @@ async function processDueSchedules() {
   const GRACE_MS = 15 * 60 * 1000;
   let missedCount = 0;
   let dueItem = null;
+  let hasWaitingDue = false;
+
   const updated = scheduledPosts.map((item) => {
     if (!item || item.state !== "scheduled" || !item.nextRunAt) return item;
     if (item.nextRunAt <= now) {
       if (now - item.nextRunAt > GRACE_MS) {
         missedCount++;
+        const isRecurring = item.schedule && item.schedule.frequency && item.schedule.frequency !== "once";
+        if (isRecurring) {
+          // Keep recurring schedules alive for their next occurrence instead of permanently killing them
+          const nextTime = computeNextScheduleRun(item.schedule, now + 60000);
+          return {
+            ...item,
+            state: nextTime ? "scheduled" : "missed",
+            lastMissedAt: now,
+            nextRunAt: nextTime
+          };
+        }
         return { ...item, state: "missed", missedAt: now };
       }
       if (!dueItem) dueItem = item;
+      else hasWaitingDue = true;
     }
     return item;
   });
@@ -1214,6 +1455,12 @@ async function processDueSchedules() {
     await lsSet({ scheduledPosts: updated, _missedSchedules: { count: missedCount, at: now } });
     await chrome.action.setBadgeText({ text: String(missedCount) });
     await chrome.action.setBadgeBackgroundColor({ color: "#D95D24" });
+  }
+
+  if (dueItem && activeLoopRunning) {
+    // Another campaign is running: re-check in 60s instead of dropping this due schedule
+    await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 60000 });
+    return;
   }
 
   if (dueItem && !activeLoopRunning) {
@@ -1231,11 +1478,18 @@ async function processDueSchedules() {
         : item
     );
     await lsSet({ scheduledPosts: afterList });
+    if (missedCount === 0) {
+      await syncMissedSchedulesState(afterList);
+    }
     await runCampaign({
       post: dueItem.post,
       groups: dueItem.groups,
       delivery: dueItem.delivery
     });
+    if (hasWaitingDue) {
+      await chrome.alarms.create(SCHED_ALARM, { when: Date.now() + 5000 });
+      return;
+    }
   }
 
   await armNextScheduleAlarm();
@@ -1251,6 +1505,7 @@ async function applyShareButtonSetting() {
         target: { tabId: tab.id },
         files: ["content/share-button.js"]
       }).catch(() => {});
+      await chrome.tabs.sendMessage(tab.id, { action: "enableShareButtons" }).catch(() => {});
     } else {
       await chrome.tabs.sendMessage(tab.id, { action: "removeShareButtons" }).catch(() => {});
     }
@@ -1258,15 +1513,24 @@ async function applyShareButtonSetting() {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const { shareButtonEnabled } = await lsGet("shareButtonEnabled");
+  const { shareButtonEnabled, isPostingInProgress } = await lsGet(["shareButtonEnabled", "isPostingInProgress"]);
   if (shareButtonEnabled === undefined) {
     await lsSet({ shareButtonEnabled: true, keepComputerAwake: true });
   }
+  if (!activeLoopRunning && (isPostingInProgress === "started" || isPostingInProgress === "paused")) {
+    await lsSet({ isPostingInProgress: "idle", postingStatus: "Idle" });
+  }
+  await healLegacyMissedRecurringSchedules();
   await armNextScheduleAlarm();
   await armNextCommentAlarm();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  const { isPostingInProgress } = await lsGet("isPostingInProgress");
+  if (!activeLoopRunning && (isPostingInProgress === "started" || isPostingInProgress === "paused")) {
+    await lsSet({ isPostingInProgress: "idle", postingStatus: "Idle" });
+  }
+  await healLegacyMissedRecurringSchedules();
   await processDueSchedules();
   await armNextCommentAlarm();
 });
@@ -1274,6 +1538,8 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === SCHED_ALARM) {
     await processDueSchedules();
+  } else if (alarm.name === SCHED_PREWAKE_ALARM) {
+    await armNextScheduleAlarm();
   } else if (alarm.name === COMMENT_ALARM) {
     await processDelayedComments();
   }
@@ -1335,6 +1601,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
     if (action === "POST_PAYLOAD") {
+      if (activeLoopRunning) {
+        sendResponse({ ok: false, error: "Kampanye lain sedang berjalan. Tunggu selesai atau hentikan terlebih dahulu." });
+        return;
+      }
       // Fire-and-forget campaign loop while returning immediate ack to popup
       runCampaign(message.payload).catch(() => {});
       sendResponse({ ok: true, started: true });
@@ -1390,35 +1660,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: `Free plan allows up to ${limits.maxActiveSchedules} active schedule. Upgrade to Pro for unlimited schedules.` });
         return;
       }
+      if (message.schedule?.frequency === "weekly" && (!Array.isArray(message.schedule.daysOfWeek) || !message.schedule.daysOfWeek.length)) {
+        sendResponse({ ok: false, error: "Pilih minimal 1 hari untuk jadwal mingguan." });
+        return;
+      }
+      if (Array.isArray(message.groups) && message.groups.length > limits.maxGroupsPerCampaign) {
+        sendResponse({ ok: false, error: `Paket Gratis maksimal ${limits.maxGroupsPerCampaign} grup per jadwal. Upgrade ke PRO untuk tanpa batas grup.` });
+        return;
+      }
       const id = message.id || `sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const nextRunAt = computeNextScheduleRun(message.schedule, Date.now());
       if (!nextRunAt) {
-        sendResponse({ ok: false, error: "Selected schedule time is in the past." });
+        sendResponse({ ok: false, error: "Waktu jadwal yang dipilih sudah lewat." });
         return;
       }
+      const list = Array.isArray(scheduledPosts) ? scheduledPosts.slice() : [];
+      const idx = list.findIndex((s) => s.id === id);
+      const prevMediaIds = idx >= 0 && Array.isArray(list[idx]?.post?.imageIds) ? list[idx].post.imageIds.slice() : [];
       const item = {
         id,
+        label: String(message.label || "").trim(),
+        groupListName: String(message.groupListName || "").trim(),
         post: message.post,
         groups: message.groups,
         delivery: message.delivery,
         schedule: message.schedule,
         state: "scheduled",
         nextRunAt,
-        createdAt: Date.now()
+        createdAt: idx >= 0 && list[idx].createdAt ? list[idx].createdAt : Date.now()
       };
-      const list = Array.isArray(scheduledPosts) ? scheduledPosts.slice() : [];
-      const idx = list.findIndex((s) => s.id === id);
       if (idx >= 0) list[idx] = item;
       else list.unshift(item);
       await lsSet({ scheduledPosts: list });
+      await syncMissedSchedulesState(list);
+      if (prevMediaIds.length) {
+        await cleanupOrphanMediaIds(prevMediaIds);
+      }
       await armNextScheduleAlarm();
       sendResponse({ ok: true, item });
       return;
     }
     if (action === "deleteScheduledPost") {
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const target = (Array.isArray(scheduledPosts) ? scheduledPosts : []).find((s) => s.id === message.id);
       const filtered = (Array.isArray(scheduledPosts) ? scheduledPosts : []).filter((s) => s.id !== message.id);
       await lsSet({ scheduledPosts: filtered });
+      await syncMissedSchedulesState(filtered);
+      if (target?.post?.imageIds?.length) {
+        await cleanupOrphanMediaIds(target.post.imageIds);
+      }
       await armNextScheduleAlarm();
       sendResponse({ ok: true });
       return;
@@ -1431,16 +1721,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
     if (action === "runScheduledNow") {
+      if (activeLoopRunning) {
+        sendResponse({ ok: false, error: "Kampanye lain sedang berjalan. Tunggu selesai atau hentikan dulu." });
+        return;
+      }
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
       const item = (Array.isArray(scheduledPosts) ? scheduledPosts : []).find((s) => s.id === message.id);
       if (!item) {
         sendResponse({ ok: false, error: "Scheduled item not found." });
         return;
       }
-      if (item.schedule?.frequency === "once") {
-        const nextList = scheduledPosts.map((s) => (s.id === item.id ? { ...s, state: "done", lastRunAt: Date.now() } : s));
-        await lsSet({ scheduledPosts: nextList });
-      }
+      const isRecurring = item.schedule && item.schedule.frequency && item.schedule.frequency !== "once";
+      const nextTime = isRecurring ? computeNextScheduleRun(item.schedule, Date.now() + 60000) : null;
+      const nextList = scheduledPosts.map((s) =>
+        s.id === item.id
+          ? {
+              ...s,
+              state: isRecurring && nextTime ? "scheduled" : "done",
+              lastRunAt: Date.now(),
+              nextRunAt: nextTime
+            }
+          : s
+      );
+      await lsSet({ scheduledPosts: nextList });
+      await syncMissedSchedulesState(nextList);
+      await armNextScheduleAlarm();
       runCampaign({ post: item.post, groups: item.groups, delivery: item.delivery }).catch(() => {});
       sendResponse({ ok: true });
       return;

@@ -20,13 +20,19 @@
     const prompts = [
       "write something",
       "tulis sesuatu",
+      "tulis kiriman",
       "buat postingan",
+      "buat kiriman",
       "create a public post",
       "create post",
       "what's on your mind",
       "apa yang anda pikirkan",
       "mulai diskusi",
+      "mulai postingan",
+      "mulai kiriman",
       "start a discussion",
+      "bagikan sesuatu",
+      "share something",
       "escribe algo",
       "écrivez quelque chose"
     ];
@@ -48,6 +54,29 @@
     };
 
     return pickFrom('[role="button"]') || pickFrom('[tabindex="0"]');
+  }
+
+  function findDiscussionTab() {
+    const tabs = Array.from(document.querySelectorAll('a[role="tab"], [role="tab"]'));
+    return tabs.find((t) => {
+      const txt = (t.textContent || "").trim().toLowerCase();
+      return txt === "discussion" || txt === "diskusi";
+    }) || null;
+  }
+
+  function diagnoseMissingComposer() {
+    const pageText = (document.body?.innerText || "").toLowerCase();
+    if (/this content isn't available|konten ini tidak tersedia|halaman ini tidak tersedia/.test(pageText)) {
+      return "Group unavailable or deleted.";
+    }
+    const joinBtn = Array.from(document.querySelectorAll('[role="button"], button')).find((b) => {
+      const t = (b.textContent || "").trim().toLowerCase();
+      return t === "join group" || t === "gabung ke grup" || t === "bergabung dengan grup";
+    });
+    if (joinBtn) {
+      return "Not a member of this group (Join Group button shown).";
+    }
+    return "Could not find group post box (check membership or permissions).";
   }
 
   function clickElementClean(el) {
@@ -269,9 +298,17 @@
       return { success: false, error: "Empty post text and no media in Safe Mode." };
     }
 
-    const trigger = await waitUntil(findComposerTrigger, 8000, 450);
+    let trigger = await waitUntil(findComposerTrigger, 6500, 450);
     if (!trigger) {
-      return { success: false, error: "Could not find group post box (check membership or permissions)." };
+      // On Buy & Sell groups, switch to the Discussion tab if present and retry
+      const discTab = findDiscussionTab();
+      if (discTab) {
+        clickElementClean(discTab);
+        trigger = await waitUntil(findComposerTrigger, 5000, 450);
+      }
+    }
+    if (!trigger) {
+      return { success: false, error: diagnoseMissingComposer() };
     }
 
     let dialog = null;
@@ -313,11 +350,11 @@
     }
 
     clickElementClean(postBtn);
-    await sleep(600);
+    await sleep(2200);
 
-    // If composer dialog is still mounted and the same submit button is still enabled, click once more
+    // Only retry click if dialog is still open, not actively submitting, and submit button is still enabled
     let curDialog = findComposerDialog();
-    if (curDialog && document.body.contains(editor)) {
+    if (curDialog && document.body.contains(editor) && !curDialog.querySelector('[role="progressbar"]')) {
       const stillBtn = findPostButton(curDialog);
       if (stillBtn) {
         clickElementClean(stillBtn);
