@@ -225,24 +225,37 @@
     return new File([bytes], mf.name || "photo.jpg", { type: mf.type || "image/jpeg" });
   }
 
-  function findMediaFileInput(dialog) {
-    const pickBest = (list) => {
-      const mediaInputs = list.filter((inp) => /image|video/i.test(inp.getAttribute("accept") || ""));
-      return (
-        mediaInputs.find((inp) => inp.multiple) ||
-        mediaInputs[mediaInputs.length - 1] ||
-        list.find((inp) => inp.multiple) ||
-        list[list.length - 1] ||
-        null
-      );
-    };
-    const inDialog = pickBest(Array.from(dialog.querySelectorAll('input[type="file"]')));
-    if (inDialog) return inDialog;
-    // Facebook Comet sometimes mounts the composer's file input in an outer React portal
-    const inDoc = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) =>
-      /image|video/i.test(inp.getAttribute("accept") || "")
+  function pickBestFileInput(list) {
+    const mediaInputs = list.filter((inp) => /image|video/i.test(inp.getAttribute("accept") || ""));
+    return (
+      mediaInputs.find((inp) => inp.multiple) ||
+      mediaInputs[mediaInputs.length - 1] ||
+      list.find((inp) => inp.multiple) ||
+      list[list.length - 1] ||
+      null
     );
-    return pickBest(inDoc);
+  }
+
+  function findDialogFileInput(dialog) {
+    return pickBestFileInput(Array.from(dialog.querySelectorAll('input[type="file"]')));
+  }
+
+  function findPhotoTriggerInDialog(dialog) {
+    const btns = Array.from(dialog.querySelectorAll('[role="button"], button'));
+    return (
+      btns.find((b) => {
+        const lbl = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        return (
+          lbl.includes("foto/video") ||
+          lbl.includes("photo/video") ||
+          lbl === "foto" ||
+          lbl === "photo" ||
+          lbl.includes("tambah foto") ||
+          lbl.includes("tambahkan foto") ||
+          lbl.includes("add photo")
+        );
+      }) || null
+    );
   }
 
   function countLargeDialogImages(dialog) {
@@ -261,7 +274,6 @@
     if (countLargeDialogImages(dialog) > baselineImgCount) {
       return true;
     }
-    // Check for Facebook's attached-media action buttons (Edit / Remove photo)
     const controls = Array.from(dialog.querySelectorAll('[role="button"], button'));
     return controls.some((b) => {
       const lbl = (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase();
@@ -309,49 +321,50 @@
 
     const baselineImgCount = countLargeDialogImages(dialog);
 
-    // Click Photo/Video button first if file input isn't visible yet
-    let fileInput = findMediaFileInput(dialog);
+    // Always look strictly INSIDE the composer dialog first (never grab background comment/cover inputs!)
+    let fileInput = findDialogFileInput(dialog);
     if (!fileInput) {
-      const photoBtn = Array.from(dialog.querySelectorAll('[role="button"], button')).find((b) => {
-        const lbl = (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase();
-        return (
-          lbl.includes("foto/video") ||
-          lbl.includes("photo/video") ||
-          lbl === "foto" ||
-          lbl === "photo" ||
-          lbl.includes("tambah foto") ||
-          lbl.includes("tambahkan foto") ||
-          lbl.includes("add photo")
-        );
-      });
+      const beforeDocInputs = new Set(document.querySelectorAll('input[type="file"]'));
+      const photoBtn = findPhotoTriggerInDialog(dialog);
       if (photoBtn) {
         clickElementClean(photoBtn);
-        fileInput = await waitUntil(() => findMediaFileInput(dialog), 3500, 300);
+        fileInput = await waitUntil(() => {
+          const inDlg = findDialogFileInput(dialog);
+          if (inDlg) return inDlg;
+          const newlyMounted = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+            (inp) => !beforeDocInputs.has(inp)
+          );
+          return pickBestFileInput(newlyMounted);
+        }, 4000, 250);
       }
     }
 
-    // Tier 1: Native prototype files setter + change event on <input type="file">
+    // Tier 1: Native prototype files setter + input/change events on composer's <input type="file">
     if (fileInput) {
       try {
         setInputFilesNative(fileInput, files);
-        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 3500, 350);
+        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 4000, 300);
       } catch {
         // Fallback to Drag & Drop / Paste below.
       }
     }
 
-    // Tier 2: Drag & Drop files onto Facebook Comet composer dropzone/dialog
+    // Tier 2: Drag & Drop files onto Facebook Comet composer dropzone and dialog
     if (!hasMediaPreview(dialog, baselineImgCount)) {
       const dropTarget =
         Array.from(dialog.querySelectorAll('[role="button"], div')).find((el) => {
           const txt = (el.getAttribute("aria-label") || el.textContent || "").trim().toLowerCase();
-          return txt.includes("seret dan lepas") || txt.includes("drag and drop") || txt.includes("tambahkan foto/video") || txt.includes("add photos/videos");
+          return (
+            txt.includes("seret dan lepas") ||
+            txt.includes("drag and drop") ||
+            txt.includes("tambahkan foto/video") ||
+            txt.includes("add photos/videos")
+          );
         }) ||
-        editor ||
         dialog;
       try {
         dispatchDropFiles(dropTarget, files);
-        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 3500, 350);
+        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 3500, 300);
       } catch {
         // Fallback to Paste below.
       }
@@ -384,7 +397,7 @@
     );
     return (
       hasMediaPreview(dialog, baselineImgCount) ||
-      Boolean(fileInput && fileInput.files && fileInput.files.length > 0)
+      Boolean(fileInput && dialog.contains(fileInput) && fileInput.files && fileInput.files.length > 0)
     );
   }
 
