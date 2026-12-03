@@ -226,48 +226,139 @@
   }
 
   function findMediaFileInput(dialog) {
-    const inputs = Array.from(dialog.querySelectorAll('input[type="file"]'));
-    return (
-      inputs.find((inp) => /image|video/i.test(inp.getAttribute("accept") || "")) ||
-      inputs[0] ||
-      null
+    const pickBest = (list) => {
+      const mediaInputs = list.filter((inp) => /image|video/i.test(inp.getAttribute("accept") || ""));
+      return (
+        mediaInputs.find((inp) => inp.multiple) ||
+        mediaInputs[mediaInputs.length - 1] ||
+        list.find((inp) => inp.multiple) ||
+        list[list.length - 1] ||
+        null
+      );
+    };
+    const inDialog = pickBest(Array.from(dialog.querySelectorAll('input[type="file"]')));
+    if (inDialog) return inDialog;
+    // Facebook Comet sometimes mounts the composer's file input in an outer React portal
+    const inDoc = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) =>
+      /image|video/i.test(inp.getAttribute("accept") || "")
     );
+    return pickBest(inDoc);
   }
 
-  function hasMediaPreview(dialog) {
-    return Boolean(dialog.querySelector('img[src^="blob:"], video[src^="blob:"]'));
+  function countLargeDialogImages(dialog) {
+    return Array.from(dialog.querySelectorAll("img")).filter((img) => {
+      const src = img.getAttribute("src") || "";
+      if (!src) return false;
+      const r = img.getBoundingClientRect();
+      return (r.width >= 56 && r.height >= 56) || src.startsWith("blob:") || src.startsWith("data:image/");
+    }).length;
+  }
+
+  function hasMediaPreview(dialog, baselineImgCount = 0) {
+    if (dialog.querySelector('img[src^="blob:"], video[src^="blob:"], img[src^="data:image/"], video')) {
+      return true;
+    }
+    if (countLargeDialogImages(dialog) > baselineImgCount) {
+      return true;
+    }
+    // Check for Facebook's attached-media action buttons (Edit / Remove photo)
+    const controls = Array.from(dialog.querySelectorAll('[role="button"], button'));
+    return controls.some((b) => {
+      const lbl = (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase();
+      return (
+        lbl === "edit" ||
+        lbl.includes("edit semua") ||
+        lbl.includes("edit all") ||
+        lbl.includes("hapus foto") ||
+        lbl.includes("remove photo") ||
+        lbl.includes("hapus video") ||
+        lbl.includes("remove video")
+      );
+    });
+  }
+
+  function setInputFilesNative(fileInput, files) {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "files")?.set;
+    if (nativeSetter) {
+      nativeSetter.call(fileInput, dt.files);
+    } else {
+      fileInput.files = dt.files;
+    }
+    fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function dispatchDropFiles(target, files) {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+    for (const type of ["dragenter", "dragover", "drop"]) {
+      const evt = new DragEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: dt
+      });
+      target.dispatchEvent(evt);
+    }
   }
 
   async function attachMediaToDialog(dialog, editor, mediaFiles) {
     const files = mediaFiles.map(base64ToFile);
     if (!files.length) return true;
 
+    const baselineImgCount = countLargeDialogImages(dialog);
+
+    // Click Photo/Video button first if file input isn't visible yet
     let fileInput = findMediaFileInput(dialog);
     if (!fileInput) {
       const photoBtn = Array.from(dialog.querySelectorAll('[role="button"], button')).find((b) => {
         const lbl = (b.getAttribute("aria-label") || b.textContent || "").trim().toLowerCase();
-        return lbl.includes("foto/video") || lbl.includes("photo/video") || lbl === "foto" || lbl === "photo" || lbl.includes("tambah foto") || lbl.includes("add photo");
+        return (
+          lbl.includes("foto/video") ||
+          lbl.includes("photo/video") ||
+          lbl === "foto" ||
+          lbl === "photo" ||
+          lbl.includes("tambah foto") ||
+          lbl.includes("tambahkan foto") ||
+          lbl.includes("add photo")
+        );
       });
       if (photoBtn) {
         clickElementClean(photoBtn);
-        fileInput = await waitUntil(() => findMediaFileInput(dialog), 3000, 300);
+        fileInput = await waitUntil(() => findMediaFileInput(dialog), 3500, 300);
       }
     }
 
+    // Tier 1: Native prototype files setter + change event on <input type="file">
     if (fileInput) {
       try {
-        const dt = new DataTransfer();
-        for (const f of files) dt.items.add(f);
-        fileInput.files = dt.files;
-        fileInput.dispatchEvent(new Event("input", { bubbles: true }));
-        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-        await sleep(1200);
+        setInputFilesNative(fileInput, files);
+        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 3500, 350);
       } catch {
-        // Fallback to editor paste below if input assignment fails.
+        // Fallback to Drag & Drop / Paste below.
       }
     }
 
-    if (!hasMediaPreview(dialog)) {
+    // Tier 2: Drag & Drop files onto Facebook Comet composer dropzone/dialog
+    if (!hasMediaPreview(dialog, baselineImgCount)) {
+      const dropTarget =
+        Array.from(dialog.querySelectorAll('[role="button"], div')).find((el) => {
+          const txt = (el.getAttribute("aria-label") || el.textContent || "").trim().toLowerCase();
+          return txt.includes("seret dan lepas") || txt.includes("drag and drop") || txt.includes("tambahkan foto/video") || txt.includes("add photos/videos");
+        }) ||
+        editor ||
+        dialog;
+      try {
+        dispatchDropFiles(dropTarget, files);
+        await waitUntil(() => hasMediaPreview(dialog, baselineImgCount), 3500, 350);
+      } catch {
+        // Fallback to Paste below.
+      }
+    }
+
+    // Tier 3: ClipboardEvent paste onto Lexical editor
+    if (!hasMediaPreview(dialog, baselineImgCount)) {
       placeCaretInside(editor);
       for (const f of files) {
         try {
@@ -278,16 +369,23 @@
             cancelable: true,
             clipboardData: dt
           }));
-          await sleep(450);
+          await sleep(500);
         } catch {
           // Ignore individual paste error.
         }
       }
     }
 
-    // Wait for Facebook preview & upload indicator to settle before submitting
-    await waitUntil(() => hasMediaPreview(dialog) && !dialog.querySelector('[role="progressbar"]'), 18000, 600);
-    return hasMediaPreview(dialog) || Boolean(fileInput && fileInput.files && fileInput.files.length > 0);
+    // Wait for Facebook preview & upload progress bar to finish before submitting
+    await waitUntil(
+      () => hasMediaPreview(dialog, baselineImgCount) && !dialog.querySelector('[role="progressbar"]'),
+      20000,
+      600
+    );
+    return (
+      hasMediaPreview(dialog, baselineImgCount) ||
+      Boolean(fileInput && fileInput.files && fileInput.files.length > 0)
+    );
   }
 
   async function runSafePost(job) {

@@ -187,7 +187,7 @@
   function buildBaseParams(tokens) {
     const params = new URLSearchParams({
       av: tokens.actorId,
-      __user: tokens.uid,
+      __user: tokens.actorId || tokens.uid,
       __a: "1",
       __req: (reqCounter++).toString(36),
       __hs: tokens.hs || "19800.HYP:comet_pkg.2.1..2.1",

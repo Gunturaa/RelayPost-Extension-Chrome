@@ -418,6 +418,11 @@ async function extractTokensFromOpenFbTab(cUser, activeActor) {
 
     const data = results && results[0] && results[0].result;
     if (!data || !data.dtsg) return null;
+    const tabActor = data.actorId || data.uid || null;
+    // Never reuse a stale personal-profile tab's fb_dtsg when acting as a Facebook Page (i_user)
+    if (activeActor && tabActor && String(tabActor) !== String(activeActor) && String(data.uid || "") !== String(activeActor)) {
+      return null;
+    }
     const uid = data.uid || cUser;
     if (!uid) return null;
     let jazoestSum = 0;
