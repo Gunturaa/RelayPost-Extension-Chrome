@@ -1107,6 +1107,8 @@
     return txt("Sekali", "Once");
   }
 
+  let queueVisibleLimit = 25;
+
   function renderQueueTab() {
     const listEl = document.getElementById("queueList");
     const emptyEl = document.getElementById("queueEmpty");
@@ -1132,7 +1134,78 @@
       activeProg && (activeProg.state === "started" || activeProg.state === "paused")
     );
 
-    for (const item of state.scheduledPosts) {
+    // Sort: running/queued first, then upcoming scheduled by soonest nextRunAt, then done/missed
+    const rankOf = (s) => {
+      if (anyCampaignRunning && activeProg.scheduleId === s.id) return 0;
+      if (s.state === "queued") return 1;
+      if (s.state === "scheduled") return 2;
+      return 3;
+    };
+    const sorted = state.scheduledPosts.slice().sort((a, b) => {
+      const ra = rankOf(a);
+      const rb = rankOf(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 1) return (Number(a.queuedAt) || 0) - (Number(b.queuedAt) || 0);
+      if (ra === 2) return (Number(a.nextRunAt) || Infinity) - (Number(b.nextRunAt) || Infinity);
+      return (Number(b.lastRunAt || b.createdAt) || 0) - (Number(a.lastRunAt || a.createdAt) || 0);
+    });
+
+    const totalCount = sorted.length;
+    const doneOrMissedCount = sorted.filter((s) => s && (s.state === "done" || s.state === "missed")).length;
+    const visibleItems = sorted.slice(0, queueVisibleLimit);
+
+    // Compact summary + bulk-clear bar (essential when managing 100-500+ schedules)
+    if (totalCount > 1) {
+      const bar = document.createElement("div");
+      bar.className = "card";
+      bar.style.padding = "8px 10px";
+      bar.style.marginBottom = "8px";
+      bar.innerHTML = `
+        <div class="card-row" style="gap:8px;flex-wrap:wrap;">
+          <span class="muted-text" style="font-size:12px;">
+            ${escapeHtml(txt(
+              `Menampilkan ${visibleItems.length} dari ${totalCount} jadwal`,
+              `Showing ${visibleItems.length} of ${totalCount} schedules`
+            ))}
+          </span>
+          <div class="inline-actions" style="gap:6px;">
+            ${doneOrMissedCount ? `<button type="button" class="btn-mini" id="clearDoneSchedBtn">${escapeHtml(txt(`Bersihkan Selesai (${doneOrMissedCount})`, `Clear Done (${doneOrMissedCount})`))}</button>` : ""}
+            <button type="button" class="btn-mini" id="clearAllSchedBtn">${escapeHtml(txt("Hapus Semua", "Clear All"))}</button>
+          </div>
+        </div>
+      `;
+      const clearDoneBtn = bar.querySelector("#clearDoneSchedBtn");
+      if (clearDoneBtn) {
+        clearDoneBtn.addEventListener("click", async () => {
+          const res = await chrome.runtime.sendMessage({ action: "clearScheduledPosts", scope: "done" });
+          if (res && res.ok) {
+            const { scheduledPosts = [] } = await chrome.storage.local.get("scheduledPosts");
+            state.scheduledPosts = scheduledPosts;
+            renderQueueTab();
+            renderQueueBadge();
+            toast(txt(`${res.removed} jadwal selesai dibersihkan.`, `Cleared ${res.removed} finished schedules.`));
+          }
+        });
+      }
+      bar.querySelector("#clearAllSchedBtn").addEventListener("click", async () => {
+        const ok = window.confirm(txt(
+          `Hapus semua ${totalCount} jadwal yang tersimpan?`,
+          `Delete all ${totalCount} saved schedules?`
+        ));
+        if (!ok) return;
+        const res = await chrome.runtime.sendMessage({ action: "clearScheduledPosts", scope: "all" });
+        if (res && res.ok) {
+          state.scheduledPosts = [];
+          queueVisibleLimit = 25;
+          renderQueueTab();
+          renderQueueBadge();
+          toast(txt("Semua jadwal berhasil dihapus.", "All schedules cleared."));
+        }
+      });
+      listEl.appendChild(bar);
+    }
+
+    for (const item of visibleItems) {
       const card = document.createElement("div");
       card.className = "card";
       const textSnippet = ((item.post?.versions && item.post.versions[0]) || item.post?.text || txt("(Postingan media)", "(Media post)")).slice(0, 90);
@@ -1259,6 +1332,24 @@
       actions.append(runBtn, editBtn, dupBtn, delBtn);
       card.appendChild(actions);
       listEl.appendChild(card);
+    }
+
+    if (totalCount > visibleItems.length) {
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn-outline btn-sm";
+      moreBtn.style.width = "100%";
+      moreBtn.style.marginTop = "6px";
+      const remaining = totalCount - visibleItems.length;
+      moreBtn.textContent = txt(
+        `Tampilkan Lebih Banyak (+${Math.min(50, remaining)} dari ${remaining} tersisa)`,
+        `Load More (+${Math.min(50, remaining)} of ${remaining} remaining)`
+      );
+      moreBtn.addEventListener("click", () => {
+        queueVisibleLimit += 50;
+        renderQueueTab();
+      });
+      listEl.appendChild(moreBtn);
     }
   }
 
@@ -2841,154 +2932,732 @@
     });
   }
 
-  function parseCsvLine(line) {
-    const out = [];
+  function detectCsvDelimiter(rawText) {
+    const firstLine = String(rawText || "").split(/\r?\n/)[0] || "";
+    let commas = 0;
+    let semis = 0;
+    let inQ = false;
+    for (let i = 0; i < firstLine.length; i++) {
+      const ch = firstLine[i];
+      if (ch === '"') inQ = !inQ;
+      else if (!inQ && ch === ",") commas++;
+      else if (!inQ && ch === ";") semis++;
+    }
+    return semis > commas ? ";" : ",";
+  }
+
+  function parseCsvTable(rawText) {
+    const clean = String(rawText || "").replace(/^\uFEFF/, "");
+    if (!clean.trim()) return [];
+    const delim = detectCsvDelimiter(clean);
+    const rows = [];
+    let row = [];
     let cur = "";
     let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
+
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
       if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
+        if (inQuotes && clean[i + 1] === '"') {
           cur += '"';
           i++;
         } else {
           inQuotes = !inQuotes;
         }
-      } else if ((ch === "," || ch === ";") && !inQuotes) {
-        out.push(cur.trim());
+      } else if (ch === delim && !inQuotes) {
+        row.push(cur.trim());
         cur = "";
+      } else if ((ch === "\n" || ch === "\r") && !inQuotes) {
+        if (ch === "\r" && clean[i + 1] === "\n") i++;
+        row.push(cur.trim());
+        cur = "";
+        if (row.some((c) => c.length > 0)) rows.push(row);
+        row = [];
       } else {
         cur += ch;
       }
     }
-    out.push(cur.trim());
-    return out;
+    row.push(cur.trim());
+    if (row.some((c) => c.length > 0)) rows.push(row);
+    return rows;
+  }
+
+  function mapBulkCsvRows(rawText) {
+    const rows = parseCsvTable(rawText);
+    if (!rows.length) return [];
+
+    const firstNorm = rows[0].map((c) => c.toLowerCase().replace(/[\s_-]+/g, ""));
+    const knownHeaders = new Set([
+      "caption", "teks", "tekspostingan", "posttext", "pesan", "isi",
+      "foto", "gambar", "photo", "photos", "media", "image", "images",
+      "komentar", "comment", "tanggal", "date", "jam", "time",
+      "frekuensi", "frequency", "label", "judul", "nama", "linkgrup", "grup", "groupurls"
+    ]);
+    const hasHeader = firstNorm.some((h) => knownHeaders.has(h));
+    const dataRows = hasHeader ? rows.slice(1) : rows;
+
+    const findCol = (aliases) => (hasHeader ? firstNorm.findIndex((h) => aliases.includes(h)) : -1);
+    const colMap = hasHeader
+      ? {
+          caption: findCol(["caption", "tekspostingan", "teks", "posttext", "pesan", "isi"]),
+          foto: findCol(["foto", "gambar", "photo", "photos", "media", "image", "images"]),
+          komentar: findCol(["komentar", "comment"]),
+          tanggal: findCol(["tanggal", "date"]),
+          jam: findCol(["jam", "time"]),
+          frekuensi: findCol(["frekuensi", "frequency"]),
+          label: findCol(["label", "judul", "nama"]),
+          grup: findCol(["linkgrup", "grup", "groupurls"])
+        }
+      : {
+          // Legacy positional fallback: tanggal, jam, frekuensi, teks_postingan, link_grup
+          tanggal: 0,
+          jam: 1,
+          frekuensi: 2,
+          caption: 3,
+          grup: 4,
+          foto: -1,
+          komentar: -1,
+          label: -1
+        };
+
+    const getCell = (r, idx) => (idx >= 0 && idx < r.length ? String(r[idx] || "").trim() : "");
+
+    return dataRows.map((r, idx) => {
+      const fotoRaw = getCell(r, colMap.foto);
+      const photoNames = fotoRaw
+        ? fotoRaw.split(/[|;]+/).map((s) => s.trim()).filter(Boolean)
+        : [];
+      return {
+        rowNum: idx + (hasHeader ? 2 : 1),
+        caption: getCell(r, colMap.caption),
+        photoNames,
+        comment: getCell(r, colMap.komentar),
+        date: getCell(r, colMap.tanggal),
+        time: getCell(r, colMap.jam),
+        frequency: getCell(r, colMap.frekuensi).toLowerCase(),
+        label: getCell(r, colMap.label),
+        groupsRaw: getCell(r, colMap.grup)
+      };
+    });
+  }
+
+  function parseDailyTimeSlots(rawSlots) {
+    const parts = String(rawSlots || "")
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{1,2}:\d{2}$/.test(s))
+      .map((s) => {
+        const [h, m] = s.split(":").map(Number);
+        if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+        return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+      })
+      .filter(Boolean);
+    return parts.length ? Array.from(new Set(parts)).sort() : ["08:00", "12:00", "16:00", "20:00"];
+  }
+
+  function buildAutoSlotDateTime(startDateStr, slots, slotIndex) {
+    const [sy, sm, sd] = String(startDateStr || "").split("-").map(Number);
+    const baseDate = (sy && sm && sd) ? new Date(sy, sm - 1, sd, 0, 0, 0, 0) : new Date(Date.now() + 24 * 3600 * 1000);
+    const dayOffset = Math.floor(slotIndex / slots.length);
+    const timeStr = slots[slotIndex % slots.length];
+    const target = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + dayOffset, 0, 0, 0, 0);
+    return {
+      date: formatLocalDateInput(target),
+      time: timeStr
+    };
   }
 
   function openBulkScheduleCsvModal() {
     if (!requirePro(txt("Impor Massal Jadwal CSV", "Bulk Schedule CSV Import"))) return;
-    openModal(txt("Impor Massal Jadwal dari CSV", "Bulk Import Schedules from CSV"), (body) => {
+    // Chrome automatically closes toolbar popups when an OS file/folder dialog opens;
+    // launch the Bulk Importer in a dedicated full Chrome tab so folder picking never closes it.
+    const curParams = new URLSearchParams(location.search);
+    if (curParams.get("view") !== "tab") {
+      chrome.tabs.create({
+        url: chrome.runtime.getURL("popup/index.html?view=tab&open=bulk-csv")
+      });
+      return;
+    }
+    openModal(txt("Impor Jadwal Massal (CSV + Folder Foto)", "Bulk Schedule Import (CSV + Photo Folder)"), (body) => {
+      const limits = getPlanLimits();
       const nextDay = formatLocalDateInput(new Date(Date.now() + 24 * 3600 * 1000));
+      const initDelivery = { ...DEFAULT_DELIVERY, ...(state.delivery || {}) };
+
+      // Group source options (Saved Collections + Current Composer Selection)
+      const groupOptions = [];
+      for (const list of state.groupLists) {
+        if (!Array.isArray(list.groups) || !list.groups.length) continue;
+        groupOptions.push({
+          key: `list:${list.id}`,
+          label: `${list.name} (${list.groups.length} ${txt("grup", "groups")})`,
+          name: list.name,
+          groups: list.groups.slice()
+        });
+      }
+      if (state.selectedGroups.length) {
+        groupOptions.push({
+          key: "__selected__",
+          label: txt(`Grup terpilih di Composer (${state.selectedGroups.length} grup)`, `Currently selected in Composer (${state.selectedGroups.length})`),
+          name: "",
+          groups: state.selectedGroups.slice()
+        });
+      }
+
+      const fileMapByRelPath = new Map();
+      const folderFilesMap = new Map();
+      const folderDisplayMap = new Map(); // lowercase leaf/path -> { label, files: File[] }
+      const looseFilesList = [];
+      const fileMapByName = new Map();
+      const fileMapByStem = new Map();
+      let totalLoadedFiles = 0;
+      let loadedListLimit = 80;
+      let parsedEntries = [];
+
+      const naturalCompare = (a, b) => String(a || "").localeCompare(String(b || ""), undefined, { numeric: true, sensitivity: "base" });
+
+      const matchPhotoFiles = (entryRaw) => {
+        const norm = String(entryRaw || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+        if (!norm) return [];
+        // 1. Exact relative path match (e.g. "Produk-A/1.jpg" or "Induk/Produk-A/1.jpg")
+        if (fileMapByRelPath.has(norm)) return [fileMapByRelPath.get(norm)];
+        // 2. Subfolder match (e.g. "Produk-A", "Kategori/Produk-A", or full path "/home/.../Produk-A" -> attaches ALL photos in that folder!)
+        if (folderFilesMap.has(norm)) {
+          return folderFilesMap.get(norm).slice().sort((a, b) => naturalCompare(a.name, b.name));
+        }
+        const leaf = norm.replace(/^.*\//, "");
+        if (folderFilesMap.has(leaf)) {
+          return folderFilesMap.get(leaf).slice().sort((a, b) => naturalCompare(a.name, b.name));
+        }
+        // 3. Fallback plain filename / stem match (e.g. "foto1.jpg" or "foto1")
+        if (fileMapByName.has(leaf)) return [fileMapByName.get(leaf)];
+        const stem = leaf.replace(/\.[^.]+$/, "");
+        if (fileMapByStem.has(stem)) return [fileMapByStem.get(stem)];
+        return [];
+      };
+
       const intro = document.createElement("p");
       intro.className = "helper-note";
       intro.textContent = txt(
-        "Kolom CSV: tanggal (YYYY-MM-DD), jam (HH:MM), frekuensi (once/daily), teks_postingan, link_grup (pisahkan beberapa grup dengan |, atau kosongkan untuk memakai grup terpilih saat ini).",
-        "CSV columns: date (YYYY-MM-DD), time (HH:MM), frequency (once/daily), post_text, group_urls (separate multiple URLs with |, or leave blank to use currently selected groups)."
+        "Siapkan 1 file CSV (kolom: caption, foto, komentar, tanggal, jam) lalu pilih folder induk foto. Jika tiap produk beda folder, di kolom foto cukup tulis nama foldernya (misal: Produk-A) atau path (Produk-A/1.jpg). Tanggal/jam kosong otomatis dibagi sesuai slot harian.",
+        "Prepare 1 CSV (columns: caption, foto, komentar, tanggal, jam) and pick the parent photo folder. If photos are in separate subfolders, write the subfolder name (e.g. Product-A) or relative path (Product-A/1.jpg). Blank date/time rows auto-spread across daily slots."
       );
       body.appendChild(intro);
 
-      const fileRow = document.createElement("div");
-      fileRow.className = "inline-actions";
-      fileRow.innerHTML = `<input id="schedCsvFile" type="file" accept=".csv,.txt" style="flex:1;" />
-        <button type="button" class="btn-outline btn-sm" id="downloadSchedCsvBtn">${escapeHtml(txt("Unduh Contoh CSV", "Download Sample CSV"))}</button>`;
-      body.appendChild(fileRow);
+      // Step 1: CSV file + Excel/CSV Template download
+      const csvRow = document.createElement("div");
+      csvRow.className = "field";
+      csvRow.innerHTML = `
+        <label for="schedCsvFile">${escapeHtml(txt("1. File CSV Jadwal (hasil Save As CSV dari Excel / Calc)", "1. Schedule CSV File (Save As CSV from Excel / Calc)"))}</label>
+        <div class="inline-actions" style="flex-wrap:wrap;">
+          <input id="schedCsvFile" type="file" accept=".csv,.txt" style="flex:1;min-width:180px;" />
+          <button type="button" class="btn-outline btn-sm" id="downloadSchedXlsxBtn">${escapeHtml(txt("Unduh Template Excel (.xlsx)", "Download Excel (.xlsx)"))}</button>
+          <button type="button" class="btn-outline btn-sm" id="downloadSchedCsvBtn">${escapeHtml(txt("Template CSV", "CSV Template"))}</button>
+        </div>
+      `;
+      body.appendChild(csvRow);
 
+      // Step 2: Photo folder or multi-photo picker (supports nested subfolders & adding multiple folders)
+      const photoRow = document.createElement("div");
+      photoRow.className = "field";
+      photoRow.innerHTML = `
+        <label>${escapeHtml(txt("2. Folder Induk / Subfolder Foto (bisa klik berulang untuk tambah folder lain)", "2. Parent / Subfolder Photos (click again to add more folders)"))}</label>
+        <div class="inline-actions" style="flex-wrap:wrap;">
+          <button type="button" class="btn-outline btn-sm" id="pickPhotoFolderBtn">${escapeHtml(txt("Pilih Folder Foto", "Pick Photo Folder"))}</button>
+          <button type="button" class="btn-outline btn-sm" id="pickMultiPhotoBtn">${escapeHtml(txt("Pilih Banyak Foto", "Pick Multiple Photos"))}</button>
+          <button type="button" class="btn-mini" id="clearLoadedPhotosBtn" hidden>${escapeHtml(txt("Reset Foto", "Clear Photos"))}</button>
+          <input id="bulkPhotoFolderInput" type="file" webkitdirectory directory multiple hidden />
+          <input id="bulkPhotoFilesInput" type="file" accept="image/*" multiple hidden />
+        </div>
+        <p class="helper-note" id="bulkPhotoSummary">${escapeHtml(txt("Belum ada foto dipilih.", "No photos loaded yet."))}</p>
+        <div id="bulkLoadedPanel" class="card" style="padding:8px 10px;margin-top:6px;" hidden>
+          <div class="card-row" style="margin-bottom:6px;gap:8px;">
+            <strong style="font-size:12px;" id="bulkLoadedHeading">${escapeHtml(txt("Folder & Foto Terbaca", "Loaded Folders & Photos"))}</strong>
+            <button type="button" class="btn-mini" id="copyFolderNamesBtn">${escapeHtml(txt("Salin Nama Folder", "Copy Folder Names"))}</button>
+          </div>
+          <div id="bulkLoadedList" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:11.5px;"></div>
+        </div>
+      `;
+      body.appendChild(photoRow);
+
+      // Live CSV + Photo Match preview box
+      const previewEl = document.createElement("div");
+      previewEl.className = "card";
+      previewEl.style.padding = "8px 10px";
+      previewEl.style.marginBottom = "8px";
+      previewEl.hidden = true;
+      body.appendChild(previewEl);
+
+      // Optional manual CSV paste area (collapsed/compact)
       const taWrap = document.createElement("div");
       taWrap.className = "field";
-      taWrap.innerHTML = `<label for="schedCsvText">${escapeHtml(txt("Isi CSV jadwal", "Schedule CSV content"))}</label>
-        <textarea id="schedCsvText" class="input" rows="6" placeholder="tanggal,jam,frekuensi,teks_postingan,link_grup"></textarea>`;
+      taWrap.innerHTML = `<label for="schedCsvText">${escapeHtml(txt("Pratinjau / Tempel Isi CSV", "Preview / Paste CSV Content"))}</label>
+        <textarea id="schedCsvText" class="input" rows="4" placeholder="caption,foto,komentar,tanggal,jam"></textarea>`;
       body.appendChild(taWrap);
 
-      fileRow.querySelector("#downloadSchedCsvBtn").addEventListener("click", () => {
+      // Step 3: Target Group List + Delivery Settings
+      const groupWrap = document.createElement("div");
+      groupWrap.className = "field";
+      const optsHtml = groupOptions.length
+        ? groupOptions.map((o) => `<option value="${escapeHtml(o.key)}">${escapeHtml(o.label)}</option>`).join("")
+        : `<option value="">${escapeHtml(txt("Belum ada grup tersimpan/terpilih", "No saved/selected groups"))}</option>`;
+      groupWrap.innerHTML = `
+        <label for="bulkGroupSource">${escapeHtml(txt("3. Kelompok Grup Tujuan (default jika kolom link_grup kosong)", "3. Target Group Collection (default when group_urls is blank)"))}</label>
+        <select id="bulkGroupSource" class="input">${optsHtml}</select>
+      `;
+      body.appendChild(groupWrap);
+
+      // Step 4: Auto-schedule date & daily time slots
+      const autoGrid = document.createElement("div");
+      autoGrid.className = "split-fields";
+      autoGrid.innerHTML = `
+        <div class="field">
+          <label for="bulkStartDate">${escapeHtml(txt("4. Tanggal Mulai (Auto-Jadwal)", "4. Start Date (Auto-Schedule)"))}</label>
+          <input id="bulkStartDate" class="input" type="date" value="${nextDay}" />
+        </div>
+        <div class="field">
+          <label for="bulkTimeSlots">${escapeHtml(txt("Jam Tayang Harian (pisahkan koma)", "Daily Time Slots (comma-separated)"))}</label>
+          <input id="bulkTimeSlots" class="input" type="text" value="08:00, 12:00, 16:00, 20:00" placeholder="08:00, 12:00, 16:00, 20:00" />
+        </div>
+      `;
+      body.appendChild(autoGrid);
+
+      // Step 5: Delivery speed / gap
+      const delivGrid = document.createElement("div");
+      delivGrid.className = "split-fields";
+      delivGrid.innerHTML = `
+        <div class="field">
+          <label for="bulkMethod">${escapeHtml(txt("Mode Kirim", "Posting Mode"))}</label>
+          <select id="bulkMethod" class="input">
+            <option value="fast" ${initDelivery.postingMethod !== "safe" ? "selected" : ""}>${escapeHtml(txt("Cepat (Latar Belakang)", "Fast (Background)"))}</option>
+            <option value="safe" ${initDelivery.postingMethod === "safe" ? "selected" : ""}>${escapeHtml(txt("Aman (Simulasi Manusia)", "Safe (Human Simulation)"))}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="bulkWait">${escapeHtml(txt("Jeda Antar Grup (menit)", "Gap Between Groups (min)"))}</label>
+          <input id="bulkWait" class="input" type="number" min="0.5" max="120" step="0.5" value="${Number(initDelivery.waitMinutes) || 3.5}" />
+        </div>
+      `;
+      body.appendChild(delivGrid);
+
+      const refreshPreview = () => {
+        const raw = taWrap.querySelector("#schedCsvText").value;
+        parsedEntries = mapBulkCsvRows(raw);
+        if (!parsedEntries.length) {
+          previewEl.hidden = true;
+          return;
+        }
+        let rowsNeedingMedia = 0;
+        let rowsMatchedMedia = 0;
+        let totalMatchedFiles = 0;
+        const missing = [];
+        for (const e of parsedEntries) {
+          if (e.photoNames.length) {
+            rowsNeedingMedia++;
+            let rowHasAny = false;
+            for (const pn of e.photoNames) {
+              const found = matchPhotoFiles(pn);
+              if (found.length) {
+                rowHasAny = true;
+                totalMatchedFiles += found.length;
+              } else if (missing.length < 4) {
+                missing.push(pn);
+              }
+            }
+            if (rowHasAny) rowsMatchedMedia++;
+          }
+        }
+        const slots = parseDailyTimeSlots(autoGrid.querySelector("#bulkTimeSlots").value);
+        const autoCount = parsedEntries.filter((e) => !e.date || !e.time).length;
+        const daysNeeded = autoCount ? Math.ceil(autoCount / slots.length) : 0;
+        previewEl.hidden = false;
+        previewEl.innerHTML = `
+          <div style="font-size:12px;line-height:1.45;">
+            <strong>${parsedEntries.length} ${escapeHtml(txt("jadwal terbaca dari CSV", "schedules parsed from CSV"))}</strong>
+            ${daysNeeded ? ` · ${escapeHtml(txt(`Auto-bagi ke ${daysNeeded} hari (${slots.length}/hari)`, `Auto-spread over ${daysNeeded} day(s) (${slots.length}/day)`))}` : ""}<br/>
+            <span class="muted-text">
+              ${rowsNeedingMedia
+                ? escapeHtml(txt(
+                    `Baris bermedia cocok: ${rowsMatchedMedia}/${rowsNeedingMedia} (${totalMatchedFiles} file foto)${missing.length ? ` · belum ketemu: ${missing.join(", ")}` : " · semua cocok!"}`,
+                    `Media rows matched: ${rowsMatchedMedia}/${rowsNeedingMedia} (${totalMatchedFiles} files)${missing.length ? ` · missing: ${missing.join(", ")}` : " · all matched!"}`
+                  ))
+                : escapeHtml(txt("Semua baris berupa postingan teks saja.", "All rows are text-only posts."))}
+            </span>
+          </div>
+        `;
+      };
+
+      let skippedVideosCount = 0;
+
+      const renderLoadedMediaPanel = () => {
+        const panel = photoRow.querySelector("#bulkLoadedPanel");
+        const listEl = photoRow.querySelector("#bulkLoadedList");
+        const heading = photoRow.querySelector("#bulkLoadedHeading");
+        const copyBtn = photoRow.querySelector("#copyFolderNamesBtn");
+        if (!totalLoadedFiles) {
+          panel.hidden = true;
+          listEl.innerHTML = "";
+          return;
+        }
+        panel.hidden = false;
+        const folderEntries = Array.from(folderDisplayMap.values()).sort((a, b) => naturalCompare(a.label, b.label));
+        copyBtn.hidden = folderEntries.length === 0;
+        heading.textContent = folderEntries.length
+          ? txt(`Folder Terbaca (${folderEntries.length} folder · ${totalLoadedFiles} foto)`, `Loaded Folders (${folderEntries.length} folders · ${totalLoadedFiles} photos)`)
+          : txt(`Foto Terbaca (${looseFilesList.length} foto)`, `Loaded Photos (${looseFilesList.length} photos)`);
+
+        listEl.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        const visibleFolders = folderEntries.slice(0, loadedListLimit);
+        for (const fe of visibleFolders) {
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;background:var(--surface-2);";
+          const sampleNames = fe.files.slice(0, 2).map((f) => f.name).join(", ") + (fe.files.length > 2 ? ", ..." : "");
+          row.innerHTML = `
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(fe.label)}">${escapeHtml(fe.label)}</div>
+              <div class="muted-text" style="font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(sampleNames)}</div>
+            </div>
+            <span class="chip" style="flex-shrink:0;">${fe.files.length} ${escapeHtml(txt("foto", "photos"))}</span>
+          `;
+          frag.appendChild(row);
+        }
+
+        if (looseFilesList.length) {
+          const visibleLoose = looseFilesList.slice(0, Math.max(20, loadedListLimit - visibleFolders.length));
+          for (const lf of visibleLoose) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 6px;border-radius:6px;background:var(--surface-2);";
+            row.innerHTML = `<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(lf.name)}</span><span class="muted-text" style="font-size:10.5px;flex-shrink:0;">${Math.max(1, Math.round((lf.size || 0) / 1024))} KB</span>`;
+            frag.appendChild(row);
+          }
+        }
+
+        const totalEntries = folderEntries.length + looseFilesList.length;
+        const shownEntries = visibleFolders.length + Math.min(looseFilesList.length, Math.max(20, loadedListLimit - visibleFolders.length));
+        if (totalEntries > shownEntries) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "btn-mini";
+          moreBtn.style.marginTop = "4px";
+          moreBtn.textContent = txt(`Tampilkan semua (${totalEntries - shownEntries} lainnya)`, `Show more (${totalEntries - shownEntries} remaining)`);
+          moreBtn.addEventListener("click", () => {
+            loadedListLimit += 150;
+            renderLoadedMediaPanel();
+          });
+          frag.appendChild(moreBtn);
+        }
+        listEl.appendChild(frag);
+      };
+
+      photoRow.querySelector("#copyFolderNamesBtn").addEventListener("click", async () => {
+        const names = Array.from(folderDisplayMap.values())
+          .sort((a, b) => naturalCompare(a.label, b.label))
+          .map((e) => e.label)
+          .join("\n");
+        if (!names) return;
+        try {
+          await navigator.clipboard.writeText(names);
+          toast(txt(`${folderDisplayMap.size} nama folder disalin! Tinggal Paste ke kolom "foto" di Excel.`, `Copied ${folderDisplayMap.size} folder name(s)! Paste directly into Excel.`));
+        } catch {
+          toast(txt("Gagal menyalin ke clipboard.", "Could not copy to clipboard."));
+        }
+      });
+
+      const ingestMediaFiles = (fileList) => {
+        const all = Array.from(fileList || []);
+        const isVideo = (f) => /^video\//i.test(f.type || "") || /\.(mp4|mov|mkv|avi|webm|m4v|3gp|wmv)$/i.test(f.name || "");
+        const isImage = (f) => !isVideo(f) && (/^image\//i.test(f.type || "") || /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(f.name || ""));
+        skippedVideosCount += all.filter(isVideo).length;
+        const files = all.filter(isImage);
+        for (const f of files) {
+          totalLoadedFiles++;
+          const base = String(f.name || "").toLowerCase();
+          const stem = base.replace(/\.[^.]+$/, "");
+          if (!fileMapByName.has(base)) fileMapByName.set(base, f);
+          if (!fileMapByStem.has(stem)) fileMapByStem.set(stem, f);
+
+          const rawRel = String(f.webkitRelativePath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+          const rel = rawRel.toLowerCase();
+          if (rel) {
+            fileMapByRelPath.set(rel, f);
+            const parts = rel.split("/");
+            const rawParts = rawRel.split("/");
+            if (parts.length >= 2) {
+              // Also index without root folder prefix: "induk/produk-a/1.jpg" -> "produk-a/1.jpg"
+              const withoutRoot = parts.slice(1).join("/");
+              fileMapByRelPath.set(withoutRoot, f);
+
+              // Preserve original casing for display list & Copy Folder Names
+              const rawDirParts = rawParts.slice(0, -1);
+              const displayLabel = rawDirParts.length >= 2 ? rawDirParts.slice(1).join("/") : rawDirParts[0];
+              const displayKey = displayLabel.toLowerCase();
+              if (!folderDisplayMap.has(displayKey)) {
+                folderDisplayMap.set(displayKey, { label: displayLabel, files: [] });
+              }
+              const dispArr = folderDisplayMap.get(displayKey).files;
+              if (!dispArr.includes(f)) dispArr.push(f);
+
+              // Index immediate folder name ("produk-a") & full folder path ("induk/produk-a" and "kategori/produk-a")
+              const folderPaths = new Set();
+              const dirParts = parts.slice(0, -1);
+              folderPaths.add(dirParts[dirParts.length - 1]); // leaf folder name, e.g. "produk-a"
+              folderPaths.add(dirParts.join("/")); // full path, e.g. "induk/produk-a"
+              if (dirParts.length >= 2) {
+                folderPaths.add(dirParts.slice(1).join("/")); // path without root, e.g. "kategori/produk-a"
+              }
+              for (const fp of folderPaths) {
+                if (!folderFilesMap.has(fp)) folderFilesMap.set(fp, []);
+                const arr = folderFilesMap.get(fp);
+                if (!arr.includes(f)) arr.push(f);
+              }
+            } else {
+              looseFilesList.push(f);
+            }
+          } else {
+            looseFilesList.push(f);
+          }
+        }
+        const clearBtn = photoRow.querySelector("#clearLoadedPhotosBtn");
+        if (clearBtn) clearBtn.hidden = totalLoadedFiles === 0;
+        const vidNote = skippedVideosCount
+          ? txt(` · ${skippedVideosCount} video diabaikan`, ` · ${skippedVideosCount} video(s) ignored`)
+          : "";
+        photoRow.querySelector("#bulkPhotoSummary").textContent = txt(
+          `${totalLoadedFiles} foto terbaca (${folderDisplayMap.size} folder terindeks${vidNote}). Bisa klik Pilih Folder lagi jika ada folder terpisah.`,
+          `${totalLoadedFiles} photo(s) loaded (${folderDisplayMap.size} folders indexed${vidNote}). Click Pick Folder again to add another folder.`
+        );
+        renderLoadedMediaPanel();
+        refreshPreview();
+      };
+
+      photoRow.querySelector("#pickPhotoFolderBtn").addEventListener("click", () => {
+        const inp = photoRow.querySelector("#bulkPhotoFolderInput");
+        inp.value = "";
+        inp.click();
+      });
+      photoRow.querySelector("#pickMultiPhotoBtn").addEventListener("click", () => {
+        const inp = photoRow.querySelector("#bulkPhotoFilesInput");
+        inp.value = "";
+        inp.click();
+      });
+      photoRow.querySelector("#clearLoadedPhotosBtn").addEventListener("click", () => {
+        fileMapByRelPath.clear();
+        folderFilesMap.clear();
+        folderDisplayMap.clear();
+        looseFilesList.length = 0;
+        fileMapByName.clear();
+        fileMapByStem.clear();
+        totalLoadedFiles = 0;
+        skippedVideosCount = 0;
+        loadedListLimit = 80;
+        photoRow.querySelector("#clearLoadedPhotosBtn").hidden = true;
+        photoRow.querySelector("#bulkPhotoSummary").textContent = txt("Belum ada foto dipilih.", "No photos loaded yet.");
+        renderLoadedMediaPanel();
+        refreshPreview();
+      });
+      photoRow.querySelector("#bulkPhotoFolderInput").addEventListener("change", (e) => ingestMediaFiles(e.target.files));
+      photoRow.querySelector("#bulkPhotoFilesInput").addEventListener("change", (e) => ingestMediaFiles(e.target.files));
+
+      csvRow.querySelector("#downloadSchedXlsxBtn").addEventListener("click", async () => {
+        try {
+          const res = await fetch(chrome.runtime.getURL("assets/template-jadwal-massal.xlsx"));
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = isId() ? "relaypost-template-jadwal-massal.xlsx" : "relaypost-bulk-schedule-template.xlsx";
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => {
+            URL.revokeObjectURL(url);
+            a.remove();
+          }, 1000);
+          toast(txt("Template Excel (.xlsx) diunduh. Isi di Excel/Calc lalu Save As CSV.", "Excel (.xlsx) template downloaded. Fill in Excel/Calc then Save As CSV."));
+        } catch {
+          toast(txt("Gagal mengunduh template Excel.", "Failed to download Excel template."));
+        }
+      });
+
+      csvRow.querySelector("#downloadSchedCsvBtn").addEventListener("click", () => {
         const sample = [
-          "tanggal,jam,frekuensi,teks_postingan,link_grup",
-          `${nextDay},08:00,once,"Promo pagi spesial, stok terbatas!",https://www.facebook.com/groups/123456789012345/`,
-          `${nextDay},12:15,daily,"Info siang hari, siap kirim hari ini.",https://www.facebook.com/groups/123456789012345/|https://www.facebook.com/groups/contohgrupjualbeli/`
+          "caption,foto,komentar,tanggal,jam,label",
+          `"Promo Produk A!\nSemua foto di folder Produk-A otomatis terupload.",Produk-A,"Link order: wa.me/628123456789",,,Produk A`,
+          `"Ready Produk B (ambil file spesifik dari subfolder).",Produk-B/1.jpg|Produk-B/2.jpg,"Tanya ukuran langsung komentar ya",,,Produk B`,
+          `"Update stok siang ini, gratis ongkir min. 2 pcs.",Produk-C,,${nextDay},12:30,Produk C`,
+          `"Contoh file langsung tanpa subfolder.",foto1.jpg,,,,Promo 4`,
+          `"Flash sale malam cuma sampai jam 22.00 WIB!",Produk-D,"Komen MAU untuk dapat voucher",,,Flash Sale`
         ].join("\r\n");
         const blob = new Blob(["\uFEFF" + sample], { type: "text/csv;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = isId() ? "relaypost-contoh-jadwal.csv" : "relaypost-sample-schedules.csv";
+        a.download = isId() ? "relaypost-template-jadwal-massal.csv" : "relaypost-bulk-schedule-template.csv";
         document.body.appendChild(a);
         a.click();
         setTimeout(() => {
           URL.revokeObjectURL(url);
           a.remove();
         }, 1000);
-        toast(txt("Contoh CSV jadwal diunduh.", "Sample schedule CSV downloaded."));
+        toast(txt("Template CSV jadwal massal diunduh (bisa langsung dibuka di Excel).", "Bulk schedule CSV template downloaded."));
       });
 
-      fileRow.querySelector("#schedCsvFile").addEventListener("change", async (e) => {
+      csvRow.querySelector("#schedCsvFile").addEventListener("change", async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
         const raw = (await file.text()).replace(/^\uFEFF/, "");
-        taWrap.querySelector("textarea").value = raw;
+        taWrap.querySelector("#schedCsvText").value = raw;
+        refreshPreview();
       });
+      taWrap.querySelector("#schedCsvText").addEventListener("input", refreshPreview);
+      autoGrid.querySelector("#bulkTimeSlots").addEventListener("input", refreshPreview);
 
       const importBtn = document.createElement("button");
       importBtn.type = "button";
       importBtn.className = "btn-primary btn-sm";
-      importBtn.textContent = txt("Impor ke Antrean Jadwal", "Import to Queue");
+      importBtn.textContent = txt("Impor Semua ke Antrean Jadwal", "Import All to Schedule Queue");
       importBtn.addEventListener("click", async () => {
-        const raw = taWrap.querySelector("textarea").value.replace(/^\uFEFF/, "");
-        const lines = raw.split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
-        if (!lines.length) {
-          toast(txt("Tempel atau pilih file CSV terlebih dahulu.", "Paste or choose a CSV file first."));
+        refreshPreview();
+        if (!parsedEntries.length) {
+          toast(txt("Pilih atau tempel isi CSV terlebih dahulu.", "Choose or paste CSV content first."));
           return;
         }
-        let imported = 0;
-        let skipped = 0;
-        for (const line of lines) {
-          const cols = parseCsvLine(line);
-          if (cols.length < 4) {
-            skipped++;
-            continue;
-          }
-          const [dateVal, timeVal, freqRaw, textVal, groupsRaw = ""] = cols;
-          if (/^(tanggal|date)$/i.test(dateVal)) continue;
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateVal) || !/^\d{1,2}:\d{2}$/.test(timeVal) || !textVal) {
-            skipped++;
-            continue;
-          }
-          const freq = ["once", "daily", "weekly", "monthly"].includes((freqRaw || "").toLowerCase())
-            ? freqRaw.toLowerCase()
-            : "once";
-          const rowGroups = [];
-          for (const part of String(groupsRaw).split("|").map((s) => s.trim()).filter(Boolean)) {
-            const m = part.match(/facebook\.com\/groups\/([^/?#\s"']+)/i);
-            if (m) rowGroups.push({ id: m[1], name: `Group ${m[1]}`, url: `https://www.facebook.com/groups/${m[1]}/` });
-          }
-          const targetGroups = rowGroups.length ? rowGroups : state.selectedGroups;
-          if (!targetGroups.length) {
-            skipped++;
-            continue;
-          }
-          const res = await chrome.runtime.sendMessage({
-            action: "schedulePost",
-            post: {
-              text: textVal,
-              versions: [textVal],
-              background: BG_PRESETS[0],
-              imageIds: [],
-              imageSetsEnabled: false,
-              imageSets: [],
-              comments: [],
-              shareUrl: null
-            },
-            groups: targetGroups,
-            delivery: state.delivery,
-            schedule: {
-              frequency: freq,
-              date: dateVal,
-              time: timeVal.padStart(5, "0"),
-              daysOfWeek: [new Date(`${dateVal}T00:00:00`).getDay()],
-              daysOfMonth: [Math.min(28, Number(dateVal.slice(8, 10)) || 1)]
-            }
-          }).catch(() => null);
-          if (res && res.ok) imported++;
-          else skipped++;
+        const chosenKey = groupWrap.querySelector("#bulkGroupSource").value;
+        const chosenSource = groupOptions.find((o) => o.key === chosenKey);
+        const defaultGroups = chosenSource ? chosenSource.groups : [];
+        if (defaultGroups.length > limits.maxGroupsPerCampaign) {
+          toast(txt(`Maksimal ${limits.maxGroupsPerCampaign} grup per jadwal.`, `Max ${limits.maxGroupsPerCampaign} groups per schedule.`));
+          return;
         }
 
-        const { scheduledPosts = [] } = await chrome.storage.local.get("scheduledPosts");
-        state.scheduledPosts = scheduledPosts;
-        renderQueueBadge();
-        renderQueueTab();
-        closeModal();
-        toast(txt(
-          `${imported} jadwal berhasil diimpor${skipped ? ` (${skipped} dilewati)` : ""}.`,
-          `Imported ${imported} schedule(s)${skipped ? ` (${skipped} skipped)` : ""}.`
-        ));
+        const startDateStr = autoGrid.querySelector("#bulkStartDate").value || nextDay;
+        const slots = parseDailyTimeSlots(autoGrid.querySelector("#bulkTimeSlots").value);
+        const waitVal = Number(delivGrid.querySelector("#bulkWait").value);
+        const bulkDelivery = {
+          ...initDelivery,
+          postingMethod: delivGrid.querySelector("#bulkMethod").value === "safe" ? "safe" : "fast",
+          waitMinutes: Number.isFinite(waitVal) && waitVal >= 0.5 ? Math.min(120, waitVal) : (Number(initDelivery.waitMinutes) || 3.5)
+        };
+
+        importBtn.disabled = true;
+        const savedMediaCache = new Map(); // deduplicate same photo file across rows
+        const itemsToSchedule = [];
+        let autoSlotCursor = 0;
+        let skipped = 0;
+
+        try {
+          for (let i = 0; i < parsedEntries.length; i++) {
+            const entry = parsedEntries[i];
+            if (i % 15 === 0) {
+              importBtn.textContent = txt(`Memproses ${i + 1}/${parsedEntries.length}...`, `Processing ${i + 1}/${parsedEntries.length}...`);
+            }
+
+            // Save matched photos (supports subfolder name -> all photos in folder, relative path, or filename)
+            const imageIds = [];
+            for (const pn of entry.photoNames) {
+              const matchedList = matchPhotoFiles(pn);
+              for (const file of matchedList) {
+                const cacheKey = `${(file.webkitRelativePath || file.name).toLowerCase()}_${file.size}_${file.lastModified || 0}`;
+                let mediaKey = savedMediaCache.get(cacheKey);
+                if (!mediaKey) {
+                  mediaKey = `bulk_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+                  await window.RelayMediaDB.saveMediaBlob(mediaKey, file, {
+                    name: file.name,
+                    type: file.type || "image/jpeg",
+                    size: file.size
+                  });
+                  savedMediaCache.set(cacheKey, mediaKey);
+                }
+                if (!imageIds.includes(mediaKey)) imageIds.push(mediaKey);
+              }
+            }
+
+            if (!entry.caption && !imageIds.length) {
+              skipped++;
+              continue;
+            }
+
+            // Resolve groups: row link_grup column OR chosen group collection dropdown
+            const rowGroups = [];
+            for (const part of String(entry.groupsRaw || "").split("|").map((s) => s.trim()).filter(Boolean)) {
+              const m = part.match(/facebook\.com\/groups\/([^/?#\s"']+)/i);
+              if (m) rowGroups.push({ id: m[1], name: `Group ${m[1]}`, url: `https://www.facebook.com/groups/${m[1]}/` });
+            }
+            const targetGroups = rowGroups.length ? rowGroups : defaultGroups;
+            if (!targetGroups.length) {
+              skipped++;
+              continue;
+            }
+
+            // Resolve date & time: explicit CSV values OR Auto-Schedule slots
+            let dateVal = /^\d{4}-\d{2}-\d{2}$/.test(entry.date) ? entry.date : "";
+            let timeVal = /^\d{1,2}:\d{2}$/.test(entry.time) ? entry.time.padStart(5, "0") : "";
+            if (!dateVal || !timeVal) {
+              const autoDt = buildAutoSlotDateTime(startDateStr, slots, autoSlotCursor++);
+              if (!dateVal) dateVal = autoDt.date;
+              if (!timeVal) timeVal = autoDt.time;
+            }
+
+            const freq = ["once", "daily", "weekly", "monthly"].includes(entry.frequency) ? entry.frequency : "once";
+            const comments = entry.comment
+              ? [{ id: `cmt_${i}`, text: entry.comment, delayMinutes: 0, imageId: null }]
+              : [];
+
+            itemsToSchedule.push({
+              label: entry.label || txt(`Jadwal #${i + 1}`, `Schedule #${i + 1}`),
+              groupListName: rowGroups.length ? "" : (chosenSource?.name || ""),
+              post: {
+                text: entry.caption,
+                versions: [entry.caption],
+                background: BG_PRESETS[0],
+                imageIds,
+                imageSetsEnabled: false,
+                imageSets: [],
+                comments,
+                shareUrl: null
+              },
+              groups: targetGroups,
+              delivery: bulkDelivery,
+              schedule: {
+                frequency: freq,
+                date: dateVal,
+                time: timeVal,
+                daysOfWeek: [new Date(`${dateVal}T00:00:00`).getDay()],
+                daysOfMonth: [Math.min(28, Number(dateVal.slice(8, 10)) || 1)]
+              }
+            });
+          }
+
+          if (!itemsToSchedule.length) {
+            toast(txt("Tidak ada baris valid untuk diimpor (cek grup tujuan / isi CSV).", "No valid rows to import (check target groups / CSV)."));
+            return;
+          }
+
+          importBtn.textContent = txt(`Menyimpan ${itemsToSchedule.length} jadwal...`, `Saving ${itemsToSchedule.length} schedules...`);
+          const res = await chrome.runtime.sendMessage({
+            action: "bulkSchedulePosts",
+            items: itemsToSchedule
+          }).catch(() => null);
+
+          if (!res || !res.ok) {
+            toast(res?.error || txt("Gagal menyimpan jadwal massal.", "Failed to save bulk schedules."));
+            return;
+          }
+
+          const { scheduledPosts = [] } = await chrome.storage.local.get("scheduledPosts");
+          state.scheduledPosts = scheduledPosts;
+          renderQueueBadge();
+          renderQueueTab();
+          closeModal();
+          switchTab("scheduled");
+          const totalSkipped = skipped + (Number(res.skipped) || 0);
+          toast(txt(
+            `${res.imported} jadwal berhasil diimpor (${savedMediaCache.size} foto tersimpan)${totalSkipped ? `, ${totalSkipped} dilewati` : ""}.`,
+            `Imported ${res.imported} schedules (${savedMediaCache.size} photos saved)${totalSkipped ? `, ${totalSkipped} skipped` : ""}.`
+          ));
+        } finally {
+          importBtn.disabled = false;
+          importBtn.textContent = txt("Impor Semua ke Antrean Jadwal", "Import All to Schedule Queue");
+        }
       });
       body.appendChild(importBtn);
     });
@@ -3643,6 +4312,10 @@
   }
 
   (async function boot() {
+    const bootParams = new URLSearchParams(location.search);
+    if (bootParams.get("view") === "tab") {
+      document.documentElement.dataset.view = "tab";
+    }
     if (window.RelayIcons) window.RelayIcons.applyIcons(document);
     await loadAllState();
     await refreshLicenseState();
@@ -3654,6 +4327,9 @@
     }
     if (SHARE_TOKEN) {
       await initShareSheetMode();
+    } else if (bootParams.get("open") === "bulk-csv") {
+      switchTab("scheduled");
+      openBulkScheduleCsvModal();
     }
   })();
 })();

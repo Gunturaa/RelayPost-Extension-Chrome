@@ -1932,6 +1932,90 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, item });
       return;
     }
+    if (action === "bulkSchedulePosts") {
+      const lic = await getLicenseState(false);
+      const limits = self.RelayLicense.getLimits(lic);
+      const incoming = Array.isArray(message.items) ? message.items : [];
+      if (!incoming.length) {
+        sendResponse({ ok: false, error: "Tidak ada jadwal yang dikirim." });
+        return;
+      }
+      const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const list = Array.isArray(scheduledPosts) ? scheduledPosts.slice() : [];
+      let activeCount = list.filter((s) => s && (s.state === "scheduled" || s.state === "queued")).length;
+      const now = Date.now();
+      let imported = 0;
+      let skipped = 0;
+      const newItems = [];
+
+      for (let idx = 0; idx < incoming.length; idx++) {
+        const entry = incoming[idx];
+        if (!entry || typeof entry !== "object") {
+          skipped++;
+          continue;
+        }
+        if (activeCount >= limits.maxActiveSchedules) {
+          skipped += incoming.length - idx;
+          break;
+        }
+        if (!Array.isArray(entry.groups) || !entry.groups.length || entry.groups.length > limits.maxGroupsPerCampaign) {
+          skipped++;
+          continue;
+        }
+        const nextRunAt = computeNextScheduleRun(entry.schedule, now);
+        if (!nextRunAt) {
+          skipped++;
+          continue;
+        }
+        const id = `sched_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+        newItems.push({
+          id,
+          label: String(entry.label || "").trim(),
+          groupListName: String(entry.groupListName || "").trim(),
+          post: entry.post,
+          groups: entry.groups,
+          delivery: entry.delivery,
+          schedule: entry.schedule,
+          state: "scheduled",
+          nextRunAt,
+          createdAt: now + idx
+        });
+        activeCount++;
+        imported++;
+      }
+
+      if (newItems.length) {
+        const merged = [...newItems, ...list];
+        await lsSet({ scheduledPosts: merged });
+        await syncMissedSchedulesState(merged);
+        await armNextScheduleAlarm();
+      }
+      sendResponse({ ok: imported > 0, imported, skipped, error: imported ? null : "Semua baris dilewati (cek waktu/grup/lisensi)." });
+      return;
+    }
+    if (action === "clearScheduledPosts") {
+      const scope = message.scope === "all" ? "all" : "done";
+      const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const list = Array.isArray(scheduledPosts) ? scheduledPosts : [];
+      const toRemove = scope === "all"
+        ? list
+        : list.filter((s) => s && (s.state === "done" || s.state === "missed"));
+      const kept = scope === "all"
+        ? []
+        : list.filter((s) => s && s.state !== "done" && s.state !== "missed");
+      await lsSet({ scheduledPosts: kept });
+      await syncMissedSchedulesState(kept);
+      const removedMediaIds = [];
+      for (const s of toRemove) {
+        if (Array.isArray(s?.post?.imageIds)) removedMediaIds.push(...s.post.imageIds);
+      }
+      if (removedMediaIds.length) {
+        await cleanupOrphanMediaIds(Array.from(new Set(removedMediaIds)));
+      }
+      await armNextScheduleAlarm();
+      sendResponse({ ok: true, removed: toRemove.length, remaining: kept.length });
+      return;
+    }
     if (action === "deleteScheduledPost") {
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
       const target = (Array.isArray(scheduledPosts) ? scheduledPosts : []).find((s) => s.id === message.id);

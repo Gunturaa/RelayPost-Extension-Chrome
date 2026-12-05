@@ -96,6 +96,17 @@ input[type="checkbox"], input[type="radio"] {
   background: var(--bg);
 }
 
+:root[data-view="tab"] .app-shell {
+  width: min(640px, 94vw);
+  min-height: 90vh;
+  max-height: none;
+  margin: 18px auto;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sheet);
+  overflow: hidden;
+}
+
 body.is-workspace .app-shell {
   width: 100%;
   max-width: 980px;
