@@ -1116,7 +1116,22 @@
     const subEl = document.getElementById("schedulerStatusSub");
 
     toggleBtn.textContent = state.schedulerPaused ? tr("resumeAllBtn") : tr("pauseAllBtn");
-    subEl.textContent = state.schedulerPaused ? tr("schedulerPaused") : tr("schedulerActive");
+    const upcomingScheduled = state.scheduledPosts
+      .filter((s) => s && s.state === "scheduled" && Number.isFinite(s.nextRunAt))
+      .sort((a, b) => a.nextRunAt - b.nextRunAt);
+    if (state.schedulerPaused) {
+      subEl.textContent = tr("schedulerPaused");
+    } else if (upcomingScheduled.length) {
+      const nextAt = upcomingScheduled[0].nextRunAt;
+      const diffMins = Math.max(1, Math.ceil((nextAt - Date.now()) / 60000));
+      const nextTimeFmt = new Date(nextAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      subEl.textContent = txt(
+        `Penjadwal aktif · Post berikutnya otomatis jam ${nextTimeFmt} (±${diffMins} mnt lagi)`,
+        `Scheduler active · Next auto-post at ${nextTimeFmt} (in ~${diffMins} min)`
+      );
+    } else {
+      subEl.textContent = tr("schedulerActive");
+    }
 
     listEl.innerHTML = "";
     if (!state.scheduledPosts.length) {
