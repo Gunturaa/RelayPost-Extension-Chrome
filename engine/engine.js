@@ -216,13 +216,18 @@
   async function resolveGroupNumericId(url) {
     const direct = extractGroupId(url);
     if (direct) return direct;
-    const res = await fetch(url, { credentials: "include" });
+    const normalizedUrl = String(url || "").replace(/^https?:\/\/(?:web|m)\.facebook\.com\//i, "https://www.facebook.com/");
+    const res = await fetch(normalizedUrl, { credentials: "include", redirect: "follow" });
     if (!res.ok) return null;
+    const redirectedId = extractGroupId(res.url);
+    if (redirectedId) return redirectedId;
     const html = await res.text();
     return (
       html.match(/"groupID":"(\d{6,17})"/)?.[1] ||
       html.match(/"groupId":"(\d{6,17})"/)?.[1] ||
+      html.match(/"group_id":"(\d{6,17})"/)?.[1] ||
       html.match(/fb:\/\/group\/\??(?:id=)?(\d{6,17})/)?.[1] ||
+      html.match(/facebook\.com\/groups\/(\d{6,17})\//)?.[1] ||
       null
     );
   }

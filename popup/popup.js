@@ -1353,9 +1353,31 @@
     }
   }
 
+  function parseFacebookGroupUrl(raw) {
+    const str = String(raw || "").trim();
+    const gm = str.match(/facebook\.com\/groups\/([^/?#\s"']+)/i);
+    if (gm) {
+      return {
+        id: gm[1],
+        url: `https://www.facebook.com/groups/${gm[1]}/`,
+        defaultName: `Group ${gm[1]}`
+      };
+    }
+    const sm = str.match(/facebook\.com\/share\/g\/([^/?#\s"']+)/i);
+    if (sm) {
+      return {
+        id: `share_${sm[1]}`,
+        url: `https://www.facebook.com/share/g/${sm[1]}/`,
+        defaultName: `Group Share ${sm[1]}`
+      };
+    }
+    return null;
+  }
+
   function normalizeGroupUrl(url) {
-    const m = String(url || "").match(/facebook\.com\/groups\/([^/?#\s]+)/i);
-    return m ? `https://www.facebook.com/groups/${m[1].toLowerCase()}/` : String(url || "").trim().toLowerCase();
+    const parsed = parseFacebookGroupUrl(url);
+    if (parsed) return parsed.url.toLowerCase();
+    return String(url || "").trim().toLowerCase();
   }
 
   async function removeGroupsFromAllLists(urls, labelHint = "") {
@@ -2007,17 +2029,23 @@
         for (const rawLine of rawLines) {
           const cells = rawLine.split(/[,;\t]+/).map((c) => c.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
           for (let ci = 0; ci < cells.length; ci++) {
-            const m = cells[ci].match(/facebook\.com\/groups\/([^/?#\s"']+)/i);
-            if (!m) continue;
-            const url = `https://www.facebook.com/groups/${m[1]}/`;
-            let existing = state.joinedGroups.find((g) => g.url === url);
+            const parsed = parseFacebookGroupUrl(cells[ci]);
+            if (!parsed) continue;
+            const url = parsed.url;
+            const normKey = url.toLowerCase();
+            let existing = state.joinedGroups.find((g) => normalizeGroupUrl(g.url) === normKey);
             if (!existing) {
-              const maybeName = cells.find((c, idx) => idx !== ci && !/facebook\.com\/groups\//i.test(c) && !/^(nama|name|nama_grup|group_name)$/i.test(c));
-              existing = { id: m[1], name: maybeName || `Group ${m[1]}`, url };
+              const maybeName = cells.find((c, idx) =>
+                idx !== ci &&
+                !/^\d+$/.test(c) &&
+                !/facebook\.com\/(?:groups|share\/g)\//i.test(c) &&
+                !/^(no|nama|name|nama_grup|nama\s+group|group_name|link|url)$/i.test(c)
+              );
+              existing = { id: parsed.id, name: maybeName || parsed.defaultName, url };
               state.joinedGroups.push(existing);
               newlyAdded += 1;
             }
-            importedMap.set(url, existing);
+            importedMap.set(normKey, existing);
           }
         }
 
@@ -2982,16 +3010,29 @@
     return rows;
   }
 
+  function extractBlueHeartProduct(caption) {
+    const lines = String(caption || "").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const m = rawLine.trim().match(/^💙\s*(.+)$/);
+      if (m && m[1]) return m[1].trim();
+    }
+    return "";
+  }
+
+  function normalizeFuzzyKey(str) {
+    return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  }
+
   function mapBulkCsvRows(rawText) {
     const rows = parseCsvTable(rawText);
     if (!rows.length) return [];
 
     const firstNorm = rows[0].map((c) => c.toLowerCase().replace(/[\s_-]+/g, ""));
     const knownHeaders = new Set([
-      "caption", "teks", "tekspostingan", "posttext", "pesan", "isi",
+      "caption", "captionfinal", "finalcaption", "teks", "tekspostingan", "posttext", "pesan", "isi",
       "foto", "gambar", "photo", "photos", "media", "image", "images",
       "komentar", "comment", "tanggal", "date", "jam", "time",
-      "frekuensi", "frequency", "label", "judul", "nama", "linkgrup", "grup", "groupurls"
+      "frekuensi", "frequency", "label", "judul", "nama", "linkgrup", "grup", "groupurls", "no"
     ]);
     const hasHeader = firstNorm.some((h) => knownHeaders.has(h));
     const dataRows = hasHeader ? rows.slice(1) : rows;
@@ -2999,7 +3040,7 @@
     const findCol = (aliases) => (hasHeader ? firstNorm.findIndex((h) => aliases.includes(h)) : -1);
     const colMap = hasHeader
       ? {
-          caption: findCol(["caption", "tekspostingan", "teks", "posttext", "pesan", "isi"]),
+          caption: findCol(["caption", "captionfinal", "finalcaption", "tekspostingan", "teks", "posttext", "pesan", "isi"]),
           foto: findCol(["foto", "gambar", "photo", "photos", "media", "image", "images"]),
           komentar: findCol(["komentar", "comment"]),
           tanggal: findCol(["tanggal", "date"]),
@@ -3023,22 +3064,113 @@
     const getCell = (r, idx) => (idx >= 0 && idx < r.length ? String(r[idx] || "").trim() : "");
 
     return dataRows.map((r, idx) => {
+      const caption = getCell(r, colMap.caption);
       const fotoRaw = getCell(r, colMap.foto);
+      const autoProduct = extractBlueHeartProduct(caption);
       const photoNames = fotoRaw
         ? fotoRaw.split(/[|;]+/).map((s) => s.trim()).filter(Boolean)
-        : [];
+        : (autoProduct ? [autoProduct] : []);
+      const productKey = normalizeFuzzyKey(photoNames[0] || autoProduct || caption.slice(0, 60));
       return {
         rowNum: idx + (hasHeader ? 2 : 1),
-        caption: getCell(r, colMap.caption),
+        caption,
         photoNames,
+        autoPhotoDetected: !fotoRaw && Boolean(autoProduct),
+        productKey,
         comment: getCell(r, colMap.komentar),
         date: getCell(r, colMap.tanggal),
         time: getCell(r, colMap.jam),
         frequency: getCell(r, colMap.frekuensi).toLowerCase(),
-        label: getCell(r, colMap.label),
+        label: getCell(r, colMap.label) || autoProduct.slice(0, 40),
         groupsRaw: getCell(r, colMap.grup)
       };
     });
+  }
+
+  function buildIntervalTimeSlots(startHHMM, endHHMM, intervalMins) {
+    const parseMin = (str, fallback) => {
+      const m = String(str || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) return fallback;
+      return Math.max(0, Math.min(23 * 60 + 59, Number(m[1]) * 60 + Number(m[2])));
+    };
+    const startM = parseMin(startHHMM, 8 * 60);
+    const endM = Math.max(startM, parseMin(endHHMM, 21 * 60));
+    const step = Math.max(5, Math.min(360, Number(intervalMins) || 30));
+    const slots = [];
+    for (let t = startM; t <= endM; t += step) {
+      const hh = String(Math.floor(t / 60)).padStart(2, "0");
+      const mm = String(t % 60).padStart(2, "0");
+      slots.push(`${hh}:${mm}`);
+      if (slots.length >= 120) break;
+    }
+    return slots.length ? slots : ["08:00"];
+  }
+
+  // Round-robin rolling distribution: assigns each CSV row to 1 target group,
+  // choosing from the product with the most remaining unused rows not yet seen by that group
+  // so each group receives up to maxPerGroup unique captions & distinct products.
+  function planRollingDistribution(entries, groups, maxPerGroup) {
+    if (!Array.isArray(entries) || !entries.length || !Array.isArray(groups) || !groups.length) return [];
+    const cap = Number(maxPerGroup) > 0 ? Math.floor(Number(maxPerGroup)) : Infinity;
+    const buckets = [];
+    const bucketByKey = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const key = entry.productKey || `__row_${i}`;
+      let b = bucketByKey.get(key);
+      if (!b) {
+        b = { key, items: [], head: 0 };
+        bucketByKey.set(key, b);
+        buckets.push(b);
+      }
+      b.items.push(entry);
+    }
+
+    const groupCounts = groups.map(() => 0);
+    const groupSeenProducts = groups.map(() => new Set());
+    const planned = [];
+    const maxTotal = Number.isFinite(cap) ? Math.min(entries.length, groups.length * cap) : entries.length;
+
+    let guard = 0;
+    while (planned.length < maxTotal && guard < maxTotal + groups.length + 5) {
+      let progressed = false;
+      for (let gIdx = 0; gIdx < groups.length && planned.length < maxTotal; gIdx++) {
+        if (groupCounts[gIdx] >= cap) continue;
+        const seen = groupSeenProducts[gIdx];
+        let bestUnseen = null;
+        let bestUnseenRem = 0;
+        let bestAny = null;
+        let bestAnyRem = 0;
+        for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
+          const b = buckets[bIdx];
+          const rem = b.items.length - b.head;
+          if (rem <= 0) continue;
+          if (!seen.has(b.key) && rem > bestUnseenRem) {
+            bestUnseen = b;
+            bestUnseenRem = rem;
+          }
+          if (rem > bestAnyRem) {
+            bestAny = b;
+            bestAnyRem = rem;
+          }
+        }
+        const chosenBucket = bestUnseen || bestAny;
+        if (!chosenBucket) break;
+        const entry = chosenBucket.items[chosenBucket.head++];
+        groupCounts[gIdx]++;
+        seen.add(chosenBucket.key);
+        planned.push({
+          entry,
+          group: groups[gIdx],
+          groupIndex: gIdx,
+          postNumInGroup: groupCounts[gIdx]
+        });
+        progressed = true;
+      }
+      if (!progressed) break;
+      guard++;
+    }
+    return planned;
   }
 
   function parseDailyTimeSlots(rawSlots) {
@@ -3105,6 +3237,7 @@
 
       const fileMapByRelPath = new Map();
       const folderFilesMap = new Map();
+      const folderFuzzyMap = new Map(); // alphanumeric-only folder key -> File[]
       const folderDisplayMap = new Map(); // lowercase leaf/path -> { label, files: File[] }
       const looseFilesList = [];
       const fileMapByName = new Map();
@@ -3128,7 +3261,37 @@
         if (folderFilesMap.has(leaf)) {
           return folderFilesMap.get(leaf).slice().sort((a, b) => naturalCompare(a.name, b.name));
         }
-        // 3. Fallback plain filename / stem match (e.g. "foto1.jpg" or "foto1")
+        // 3. Fuzzy alphanumeric folder match (handles minor spacing/dash/underscore diffs from 💙 product lines)
+        const fuzzy = normalizeFuzzyKey(leaf);
+        if (fuzzy && folderFuzzyMap.has(fuzzy)) {
+          return folderFuzzyMap.get(fuzzy).slice().sort((a, b) => naturalCompare(a.name, b.name));
+        }
+        // 3b. Prefix fuzzy match (e.g. caption "EVERCOIN 9PRO S" -> folder "EVERCOIN 9PRO S Muslim Smartwatch ... _ Shopee Indonesia")
+        // Rejects immediate trailing digits so "Model" won't accidentally hijack "Model 2" / "Model 3".
+        if (fuzzy.length >= 8) {
+          let bestPrefixFiles = null;
+          let bestPrefixLen = Infinity;
+          let bestReverseFiles = null;
+          let bestReverseLen = 0;
+          for (const [fk, fList] of folderFuzzyMap.entries()) {
+            if (fk.startsWith(fuzzy) && !/^\d/.test(fk.slice(fuzzy.length))) {
+              if (fk.length < bestPrefixLen) {
+                bestPrefixLen = fk.length;
+                bestPrefixFiles = fList;
+              }
+            } else if (fk.length >= 10 && fuzzy.startsWith(fk) && !/^\d/.test(fuzzy.slice(fk.length))) {
+              if (fk.length > bestReverseLen) {
+                bestReverseLen = fk.length;
+                bestReverseFiles = fList;
+              }
+            }
+          }
+          const prefixHit = bestPrefixFiles || bestReverseFiles;
+          if (prefixHit) {
+            return prefixHit.slice().sort((a, b) => naturalCompare(a.name, b.name));
+          }
+        }
+        // 4. Fallback plain filename / stem match (e.g. "foto1.jpg" or "foto1")
         if (fileMapByName.has(leaf)) return [fileMapByName.get(leaf)];
         const stem = leaf.replace(/\.[^.]+$/, "");
         if (fileMapByStem.has(stem)) return [fileMapByStem.get(stem)];
@@ -3194,7 +3357,7 @@
         <textarea id="schedCsvText" class="input" rows="4" placeholder="caption,foto,komentar,tanggal,jam"></textarea>`;
       body.appendChild(taWrap);
 
-      // Step 3: Target Group List + Delivery Settings
+      // Step 3: Target Group List + Rolling Distribution
       const groupWrap = document.createElement("div");
       groupWrap.className = "field";
       const optsHtml = groupOptions.length
@@ -3206,20 +3369,78 @@
       `;
       body.appendChild(groupWrap);
 
-      // Step 4: Auto-schedule date & daily time slots
-      const autoGrid = document.createElement("div");
-      autoGrid.className = "split-fields";
-      autoGrid.innerHTML = `
+      const distGrid = document.createElement("div");
+      distGrid.className = "split-fields";
+      distGrid.innerHTML = `
+        <div class="field">
+          <label for="bulkGroupDist">${escapeHtml(txt("Distribusi ke Grup", "Group Distribution"))}</label>
+          <select id="bulkGroupDist" class="input">
+            <option value="rolling" selected>${escapeHtml(txt("Rolling: 1 Grup / Baris (Beda Caption)", "Rolling: 1 Group / Row (Unique Captions)"))}</option>
+            <option value="all">${escapeHtml(txt("Semua Grup / Baris (Broadcast)", "All Groups / Row (Broadcast)"))}</option>
+          </select>
+        </div>
+        <div class="field" id="bulkMaxPerGroupWrap">
+          <label for="bulkMaxPerGroup">${escapeHtml(txt("Maks Post / Grup (0 = semua)", "Max Posts / Group (0 = all)"))}</label>
+          <input id="bulkMaxPerGroup" class="input" type="number" min="0" max="500" step="1" value="10" />
+        </div>
+      `;
+      body.appendChild(distGrid);
+
+      // Step 4: Auto-schedule date & daily time mode (Slots or Interval)
+      const autoModeGrid = document.createElement("div");
+      autoModeGrid.className = "split-fields";
+      autoModeGrid.innerHTML = `
         <div class="field">
           <label for="bulkStartDate">${escapeHtml(txt("4. Tanggal Mulai (Auto-Jadwal)", "4. Start Date (Auto-Schedule)"))}</label>
           <input id="bulkStartDate" class="input" type="date" value="${nextDay}" />
         </div>
         <div class="field">
-          <label for="bulkTimeSlots">${escapeHtml(txt("Jam Tayang Harian (pisahkan koma)", "Daily Time Slots (comma-separated)"))}</label>
-          <input id="bulkTimeSlots" class="input" type="text" value="08:00, 12:00, 16:00, 20:00" placeholder="08:00, 12:00, 16:00, 20:00" />
+          <label for="bulkTimeMode">${escapeHtml(txt("Pola Jam Auto-Jadwal", "Auto-Schedule Time Mode"))}</label>
+          <select id="bulkTimeMode" class="input">
+            <option value="interval" selected>${escapeHtml(txt("Interval Menit (Otomatis)", "Minute Interval (Auto)"))}</option>
+            <option value="slots">${escapeHtml(txt("Slot Jam Harian (Manual)", "Daily Time Slots (Manual)"))}</option>
+          </select>
         </div>
       `;
-      body.appendChild(autoGrid);
+      body.appendChild(autoModeGrid);
+
+      const slotsWrap = document.createElement("div");
+      slotsWrap.className = "field";
+      slotsWrap.hidden = true;
+      slotsWrap.innerHTML = `
+        <label for="bulkTimeSlots">${escapeHtml(txt("Jam Tayang Harian (pisahkan koma)", "Daily Time Slots (comma-separated)"))}</label>
+        <input id="bulkTimeSlots" class="input" type="text" value="08:00, 12:00, 16:00, 20:00" placeholder="08:00, 12:00, 16:00, 20:00" />
+      `;
+      body.appendChild(slotsWrap);
+
+      const intervalWrap = document.createElement("div");
+      intervalWrap.className = "split-fields";
+      intervalWrap.innerHTML = `
+        <div class="field">
+          <label for="bulkIntStart">${escapeHtml(txt("Jam Aktif (Mulai – Sampai)", "Active Window (Start – End)"))}</label>
+          <div class="inline-actions" style="gap:6px;">
+            <input id="bulkIntStart" class="input" type="time" value="08:00" style="flex:1;" />
+            <input id="bulkIntEnd" class="input" type="time" value="21:00" style="flex:1;" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="bulkIntMins">${escapeHtml(txt("Jeda Antar Jadwal (menit)", "Interval Between Schedules (min)"))}</label>
+          <input id="bulkIntMins" class="input" type="number" min="5" max="360" step="1" value="20" />
+        </div>
+      `;
+      body.appendChild(intervalWrap);
+
+      const getActiveTimeSlots = () => {
+        const mode = autoModeGrid.querySelector("#bulkTimeMode").value;
+        if (mode === "interval") {
+          return buildIntervalTimeSlots(
+            intervalWrap.querySelector("#bulkIntStart").value,
+            intervalWrap.querySelector("#bulkIntEnd").value,
+            intervalWrap.querySelector("#bulkIntMins").value
+          );
+        }
+        return parseDailyTimeSlots(slotsWrap.querySelector("#bulkTimeSlots").value);
+      };
 
       // Step 5: Delivery speed / gap
       const delivGrid = document.createElement("div");
@@ -3242,15 +3463,34 @@
       const refreshPreview = () => {
         const raw = taWrap.querySelector("#schedCsvText").value;
         parsedEntries = mapBulkCsvRows(raw);
+        const distMode = distGrid.querySelector("#bulkGroupDist").value;
+        distGrid.querySelector("#bulkMaxPerGroupWrap").hidden = distMode !== "rolling";
+        const timeMode = autoModeGrid.querySelector("#bulkTimeMode").value;
+        slotsWrap.hidden = timeMode !== "slots";
+        intervalWrap.hidden = timeMode !== "interval";
+
         if (!parsedEntries.length) {
           previewEl.hidden = true;
           return;
         }
+        const chosenKey = groupWrap.querySelector("#bulkGroupSource").value;
+        const chosenSource = groupOptions.find((o) => o.key === chosenKey);
+        const selGroups = chosenSource ? chosenSource.groups : [];
+        const maxPerGrp = Math.max(0, Number(distGrid.querySelector("#bulkMaxPerGroup").value) || 0);
+        const activePlan = distMode === "rolling" && selGroups.length
+          ? planRollingDistribution(parsedEntries, selGroups, maxPerGrp)
+          : parsedEntries.map((entry) => ({ entry }));
+        const activeEntries = activePlan.map((p) => p.entry);
+
         let rowsNeedingMedia = 0;
         let rowsMatchedMedia = 0;
         let totalMatchedFiles = 0;
+        let autoBlueCount = 0;
+        let placeholderCount = 0;
         const missing = [];
-        for (const e of parsedEntries) {
+        for (const e of activeEntries) {
+          if (/link\s*xxx|gu&g|butuh\s*&a/i.test(e.caption)) placeholderCount++;
+          if (e.autoPhotoDetected) autoBlueCount++;
           if (e.photoNames.length) {
             rowsNeedingMedia++;
             let rowHasAny = false;
@@ -3259,29 +3499,40 @@
               if (found.length) {
                 rowHasAny = true;
                 totalMatchedFiles += found.length;
-              } else if (missing.length < 4) {
+              } else if (missing.length < 4 && !missing.includes(pn)) {
                 missing.push(pn);
               }
             }
             if (rowHasAny) rowsMatchedMedia++;
           }
         }
-        const slots = parseDailyTimeSlots(autoGrid.querySelector("#bulkTimeSlots").value);
-        const autoCount = parsedEntries.filter((e) => !e.date || !e.time).length;
+        const slots = getActiveTimeSlots();
+        const autoCount = activeEntries.filter((e) => !e.date || !e.time).length;
         const daysNeeded = autoCount ? Math.ceil(autoCount / slots.length) : 0;
+        const distSummary = distMode === "rolling" && selGroups.length
+          ? txt(
+              `Rolling: ${activeEntries.length} jadwal ke ${selGroups.length} grup (~${Math.ceil(activeEntries.length / selGroups.length)} beda caption/grup)`,
+              `Rolling: ${activeEntries.length} schedules across ${selGroups.length} groups (~${Math.ceil(activeEntries.length / selGroups.length)} unique/group)`
+            )
+          : txt(
+              `${activeEntries.length} jadwal terbaca dari CSV`,
+              `${activeEntries.length} schedules parsed from CSV`
+            );
+
         previewEl.hidden = false;
         previewEl.innerHTML = `
           <div style="font-size:12px;line-height:1.45;">
-            <strong>${parsedEntries.length} ${escapeHtml(txt("jadwal terbaca dari CSV", "schedules parsed from CSV"))}</strong>
-            ${daysNeeded ? ` · ${escapeHtml(txt(`Auto-bagi ke ${daysNeeded} hari (${slots.length}/hari)`, `Auto-spread over ${daysNeeded} day(s) (${slots.length}/day)`))}` : ""}<br/>
+            <strong>${escapeHtml(distSummary)}</strong>
+            ${daysNeeded ? ` · ${escapeHtml(txt(`Auto-bagi ${daysNeeded} hari (${slots.length} slot/hari)`, `Auto-spread ${daysNeeded} day(s) (${slots.length} slots/day)`))}` : ""}<br/>
             <span class="muted-text">
               ${rowsNeedingMedia
                 ? escapeHtml(txt(
-                    `Baris bermedia cocok: ${rowsMatchedMedia}/${rowsNeedingMedia} (${totalMatchedFiles} file foto)${missing.length ? ` · belum ketemu: ${missing.join(", ")}` : " · semua cocok!"}`,
-                    `Media rows matched: ${rowsMatchedMedia}/${rowsNeedingMedia} (${totalMatchedFiles} files)${missing.length ? ` · missing: ${missing.join(", ")}` : " · all matched!"}`
+                    `Foto cocok: ${rowsMatchedMedia}/${rowsNeedingMedia} baris (${totalMatchedFiles} file)${autoBlueCount ? " · auto-baca 💙" : ""}${missing.length ? ` · belum ketemu: ${missing.join(", ")}` : " · semua cocok!"}`,
+                    `Photos matched: ${rowsMatchedMedia}/${rowsNeedingMedia} rows (${totalMatchedFiles} files)${autoBlueCount ? " · auto 💙" : ""}${missing.length ? ` · missing: ${missing.join(", ")}` : " · all matched!"}`
                   ))
                 : escapeHtml(txt("Semua baris berupa postingan teks saja.", "All rows are text-only posts."))}
             </span>
+            ${placeholderCount ? `<div style="color:var(--warn);font-size:11px;margin-top:3px;">${escapeHtml(txt(`Perhatian: ${placeholderCount} baris masih mengandung "link xxx" atau typo "gu&g".`, `Notice: ${placeholderCount} row(s) still contain "link xxx" or typo "gu&g".`))}</div>` : ""}
           </div>
         `;
       };
@@ -3409,6 +3660,12 @@
                 if (!folderFilesMap.has(fp)) folderFilesMap.set(fp, []);
                 const arr = folderFilesMap.get(fp);
                 if (!arr.includes(f)) arr.push(f);
+                const fz = normalizeFuzzyKey(fp);
+                if (fz) {
+                  if (!folderFuzzyMap.has(fz)) folderFuzzyMap.set(fz, []);
+                  const fzArr = folderFuzzyMap.get(fz);
+                  if (!fzArr.includes(f)) fzArr.push(f);
+                }
               }
             } else {
               looseFilesList.push(f);
@@ -3443,6 +3700,7 @@
       photoRow.querySelector("#clearLoadedPhotosBtn").addEventListener("click", () => {
         fileMapByRelPath.clear();
         folderFilesMap.clear();
+        folderFuzzyMap.clear();
         folderDisplayMap.clear();
         looseFilesList.length = 0;
         fileMapByName.clear();
@@ -3509,7 +3767,14 @@
         refreshPreview();
       });
       taWrap.querySelector("#schedCsvText").addEventListener("input", refreshPreview);
-      autoGrid.querySelector("#bulkTimeSlots").addEventListener("input", refreshPreview);
+      groupWrap.querySelector("#bulkGroupSource").addEventListener("change", refreshPreview);
+      distGrid.querySelector("#bulkGroupDist").addEventListener("change", refreshPreview);
+      distGrid.querySelector("#bulkMaxPerGroup").addEventListener("input", refreshPreview);
+      autoModeGrid.querySelector("#bulkTimeMode").addEventListener("change", refreshPreview);
+      slotsWrap.querySelector("#bulkTimeSlots").addEventListener("input", refreshPreview);
+      intervalWrap.querySelector("#bulkIntStart").addEventListener("change", refreshPreview);
+      intervalWrap.querySelector("#bulkIntEnd").addEventListener("change", refreshPreview);
+      intervalWrap.querySelector("#bulkIntMins").addEventListener("input", refreshPreview);
 
       const importBtn = document.createElement("button");
       importBtn.type = "button";
@@ -3524,19 +3789,25 @@
         const chosenKey = groupWrap.querySelector("#bulkGroupSource").value;
         const chosenSource = groupOptions.find((o) => o.key === chosenKey);
         const defaultGroups = chosenSource ? chosenSource.groups : [];
-        if (defaultGroups.length > limits.maxGroupsPerCampaign) {
+        const distMode = distGrid.querySelector("#bulkGroupDist").value;
+        const maxPerGrp = Math.max(0, Number(distGrid.querySelector("#bulkMaxPerGroup").value) || 0);
+        if (distMode !== "rolling" && defaultGroups.length > limits.maxGroupsPerCampaign) {
           toast(txt(`Maksimal ${limits.maxGroupsPerCampaign} grup per jadwal.`, `Max ${limits.maxGroupsPerCampaign} groups per schedule.`));
           return;
         }
 
-        const startDateStr = autoGrid.querySelector("#bulkStartDate").value || nextDay;
-        const slots = parseDailyTimeSlots(autoGrid.querySelector("#bulkTimeSlots").value);
+        const startDateStr = autoModeGrid.querySelector("#bulkStartDate").value || nextDay;
+        const slots = getActiveTimeSlots();
         const waitVal = Number(delivGrid.querySelector("#bulkWait").value);
         const bulkDelivery = {
           ...initDelivery,
           postingMethod: delivGrid.querySelector("#bulkMethod").value === "safe" ? "safe" : "fast",
           waitMinutes: Number.isFinite(waitVal) && waitVal >= 0.5 ? Math.min(120, waitVal) : (Number(initDelivery.waitMinutes) || 3.5)
         };
+
+        const workItems = distMode === "rolling" && defaultGroups.length
+          ? planRollingDistribution(parsedEntries, defaultGroups, maxPerGrp)
+          : parsedEntries.map((entry) => ({ entry, group: null, postNumInGroup: 0 }));
 
         importBtn.disabled = true;
         const savedMediaCache = new Map(); // deduplicate same photo file across rows
@@ -3545,10 +3816,11 @@
         let skipped = 0;
 
         try {
-          for (let i = 0; i < parsedEntries.length; i++) {
-            const entry = parsedEntries[i];
+          for (let i = 0; i < workItems.length; i++) {
+            const plan = workItems[i];
+            const entry = plan.entry;
             if (i % 15 === 0) {
-              importBtn.textContent = txt(`Memproses ${i + 1}/${parsedEntries.length}...`, `Processing ${i + 1}/${parsedEntries.length}...`);
+              importBtn.textContent = txt(`Memproses ${i + 1}/${workItems.length}...`, `Processing ${i + 1}/${workItems.length}...`);
             }
 
             // Save matched photos (supports subfolder name -> all photos in folder, relative path, or filename)
@@ -3576,14 +3848,16 @@
               continue;
             }
 
-            // Resolve groups: row link_grup column OR chosen group collection dropdown
+            // Resolve groups: explicit row link_grup OR Rolling 1-group plan OR all defaultGroups
             const rowGroups = [];
             for (const part of String(entry.groupsRaw || "").split("|").map((s) => s.trim()).filter(Boolean)) {
-              const m = part.match(/facebook\.com\/groups\/([^/?#\s"']+)/i);
-              if (m) rowGroups.push({ id: m[1], name: `Group ${m[1]}`, url: `https://www.facebook.com/groups/${m[1]}/` });
+              const parsed = parseFacebookGroupUrl(part);
+              if (parsed) rowGroups.push({ id: parsed.id, name: parsed.defaultName, url: parsed.url });
             }
-            const targetGroups = rowGroups.length ? rowGroups : defaultGroups;
-            if (!targetGroups.length) {
+            const targetGroups = rowGroups.length
+              ? rowGroups
+              : (plan.group ? [plan.group] : defaultGroups);
+            if (!targetGroups.length || targetGroups.length > limits.maxGroupsPerCampaign) {
               skipped++;
               continue;
             }
@@ -3602,9 +3876,14 @@
               ? [{ id: `cmt_${i}`, text: entry.comment, delayMinutes: 0, imageId: null }]
               : [];
 
+            const baseLabel = entry.label || txt(`Jadwal #${i + 1}`, `Schedule #${i + 1}`);
+            const itemLabel = plan.group && plan.postNumInGroup
+              ? `${baseLabel} · #${plan.postNumInGroup}`
+              : baseLabel;
+
             itemsToSchedule.push({
-              label: entry.label || txt(`Jadwal #${i + 1}`, `Schedule #${i + 1}`),
-              groupListName: rowGroups.length ? "" : (chosenSource?.name || ""),
+              label: itemLabel,
+              groupListName: rowGroups.length ? "" : (plan.group?.name || chosenSource?.name || ""),
               post: {
                 text: entry.caption,
                 versions: [entry.caption],

@@ -1387,6 +1387,32 @@ async function runCampaign(payload) {
       `Campaign finished: ${progress.successCount} posted, ${progress.pendingCount} pending, ${progress.failedCount} failed.`,
       progress.failedCount > 0 ? "warn" : "success"
     );
+
+    // Auto-cleanup media blobs for completed one-time schedules (keeps blobs still referenced by future schedules)
+    if (progress.state !== "stopped" && payload.scheduleId) {
+      try {
+        const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+        const targetIdx = Array.isArray(scheduledPosts)
+          ? scheduledPosts.findIndex((s) => s && s.id === payload.scheduleId && s.state === "done")
+          : -1;
+        if (targetIdx >= 0) {
+          const doneItem = scheduledPosts[targetIdx];
+          const candIds = Array.isArray(doneItem?.post?.imageIds) ? doneItem.post.imageIds.slice() : [];
+          if (candIds.length) {
+            const updatedList = scheduledPosts.slice();
+            updatedList[targetIdx] = {
+              ...doneItem,
+              post: { ...doneItem.post, imageIds: [] },
+              mediaCleaned: true
+            };
+            await lsSet({ scheduledPosts: updatedList });
+            await cleanupOrphanMediaIds(candIds);
+          }
+        }
+      } catch {
+        // Ignore non-critical cleanup failure.
+      }
+    }
     return { ok: true, progress };
   } catch (err) {
     const errMsg = err?.message || "Campaign failed.";
