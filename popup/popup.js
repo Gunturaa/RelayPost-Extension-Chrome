@@ -3546,7 +3546,8 @@
         const chosenSource = groupOptions.find((o) => o.key === chosenKey);
         const selGroups = chosenSource ? chosenSource.groups : [];
         const maxPerGrp = Math.max(0, Number(distGrid.querySelector("#bulkMaxPerGroup").value) || 0);
-        const activePlan = distMode === "rolling" && selGroups.length
+        const hasExplicitGroups = parsedEntries.some((e) => Boolean(e.groupsRaw));
+        const activePlan = distMode === "rolling" && selGroups.length && !hasExplicitGroups
           ? planRollingDistribution(parsedEntries, selGroups, maxPerGrp)
           : parsedEntries.map((entry) => ({ entry }));
         const activeEntries = activePlan.map((p) => p.entry);
@@ -3578,15 +3579,20 @@
         const slots = getActiveTimeSlots();
         const autoCount = activeEntries.filter((e) => !e.date || !e.time).length;
         const daysNeeded = autoCount ? Math.ceil(autoCount / slots.length) : 0;
-        const distSummary = distMode === "rolling" && selGroups.length
+        const distSummary = hasExplicitGroups
           ? txt(
-              `Rolling: ${activeEntries.length} jadwal ke ${selGroups.length} grup (~${Math.ceil(activeEntries.length / selGroups.length)} beda caption/grup)`,
-              `Rolling: ${activeEntries.length} schedules across ${selGroups.length} groups (~${Math.ceil(activeEntries.length / selGroups.length)} unique/group)`
+              `${activeEntries.length} jadwal terbaca (pakai kolom link_grup dari CSV)`,
+              `${activeEntries.length} schedules parsed (using link_grup column from CSV)`
             )
-          : txt(
-              `${activeEntries.length} jadwal terbaca dari CSV`,
-              `${activeEntries.length} schedules parsed from CSV`
-            );
+          : distMode === "rolling" && selGroups.length
+            ? txt(
+                `Rolling: ${activeEntries.length} jadwal ke ${selGroups.length} grup (~${Math.ceil(activeEntries.length / selGroups.length)} beda caption/grup)`,
+                `Rolling: ${activeEntries.length} schedules across ${selGroups.length} groups (~${Math.ceil(activeEntries.length / selGroups.length)} unique/group)`
+              )
+            : txt(
+                `${activeEntries.length} jadwal terbaca dari CSV`,
+                `${activeEntries.length} schedules parsed from CSV`
+              );
 
         previewEl.hidden = false;
         previewEl.innerHTML = `
@@ -3860,7 +3866,8 @@
         const defaultGroups = chosenSource ? chosenSource.groups : [];
         const distMode = distGrid.querySelector("#bulkGroupDist").value;
         const maxPerGrp = Math.max(0, Number(distGrid.querySelector("#bulkMaxPerGroup").value) || 0);
-        if (distMode !== "rolling" && defaultGroups.length > limits.maxGroupsPerCampaign) {
+        const hasExplicitGroups = parsedEntries.some((e) => Boolean(e.groupsRaw));
+        if (!hasExplicitGroups && distMode !== "rolling" && defaultGroups.length > limits.maxGroupsPerCampaign) {
           toast(txt(`Maksimal ${limits.maxGroupsPerCampaign} grup per jadwal.`, `Max ${limits.maxGroupsPerCampaign} groups per schedule.`));
           return;
         }
@@ -3874,7 +3881,7 @@
           waitMinutes: Number.isFinite(waitVal) && waitVal >= 0.5 ? Math.min(120, waitVal) : (Number(initDelivery.waitMinutes) || 3.5)
         };
 
-        const workItems = distMode === "rolling" && defaultGroups.length
+        const workItems = distMode === "rolling" && defaultGroups.length && !hasExplicitGroups
           ? planRollingDistribution(parsedEntries, defaultGroups, maxPerGrp)
           : parsedEntries.map((entry) => ({ entry, group: null, postNumInGroup: 0 }));
 
