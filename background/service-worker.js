@@ -2119,6 +2119,69 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, queued: false });
       return;
     }
+    if (action === "runAllScheduledNow") {
+      const gapMinutes = Math.max(1, Math.min(240, Number(message.gapMinutes) || 5));
+      const gapMs = Math.round(gapMinutes * 60 * 1000);
+      const { scheduledPosts = [] } = await lsGet("scheduledPosts");
+      const list = Array.isArray(scheduledPosts) ? scheduledPosts : [];
+      const pending = list
+        .filter((s) => s && (s.state === "scheduled" || s.state === "missed" || s.state === "queued"))
+        .sort((a, b) => (Number(a.nextRunAt || a.queuedAt || a.createdAt) || 0) - (Number(b.nextRunAt || b.queuedAt || b.createdAt) || 0));
+
+      if (!pending.length) {
+        sendResponse({ ok: false, error: "Tidak ada jadwal aktif yang bisa dijalankan." });
+        return;
+      }
+
+      const now = Date.now();
+      const firstItem = pending[0];
+      const slotMap = new Map();
+      for (let idx = 0; idx < pending.length; idx++) {
+        slotMap.set(pending[idx].id, idx);
+      }
+
+      const startImmediately = !activeLoopRunning;
+      const nextList = list.map((s) => {
+        if (!s || !slotMap.has(s.id)) return s;
+        const idx = slotMap.get(s.id);
+        if (idx === 0 && startImmediately) {
+          const isRecurring = s.schedule && s.schedule.frequency && s.schedule.frequency !== "once";
+          const nextTime = isRecurring ? computeNextScheduleRun(s.schedule, now + 60000) : null;
+          return {
+            ...s,
+            state: isRecurring && nextTime ? "scheduled" : "done",
+            queuedAt: null,
+            lastRunAt: now,
+            nextRunAt: nextTime
+          };
+        }
+        const runAt = now + (startImmediately ? idx : idx + 1) * gapMs;
+        const d = new Date(runAt);
+        const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const timeStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        return {
+          ...s,
+          state: "scheduled",
+          queuedAt: null,
+          nextRunAt: runAt,
+          schedule: s.schedule ? { ...s.schedule, date: dateStr, time: timeStr } : s.schedule
+        };
+      });
+
+      await lsSet({ scheduledPosts: nextList, schedulerPaused: false });
+      await syncMissedSchedulesState(nextList);
+      await armNextScheduleAlarm();
+      if (startImmediately && firstItem) {
+        runCampaign({
+          post: firstItem.post,
+          groups: firstItem.groups,
+          delivery: firstItem.delivery,
+          scheduleId: firstItem.id
+        }).catch(() => {});
+      }
+      sendResponse({ ok: true, total: pending.length, startedImmediately: startImmediately, gapMinutes });
+      return;
+    }
     if (action === "cancelQueuedSchedule") {
       const { scheduledPosts = [] } = await lsGet("scheduledPosts");
       const now = Date.now();

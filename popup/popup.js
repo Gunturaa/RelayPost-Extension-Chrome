@@ -1151,10 +1151,11 @@
     });
 
     const totalCount = sorted.length;
+    const pendingRunCount = sorted.filter((s) => s && (s.state === "scheduled" || s.state === "missed" || s.state === "queued")).length;
     const doneOrMissedCount = sorted.filter((s) => s && (s.state === "done" || s.state === "missed")).length;
     const visibleItems = sorted.slice(0, queueVisibleLimit);
 
-    // Compact summary + bulk-clear bar (essential when managing 100-500+ schedules)
+    // Compact summary + bulk actions bar (essential when managing 100-500+ schedules)
     if (totalCount > 1) {
       const bar = document.createElement("div");
       bar.className = "card";
@@ -1168,12 +1169,65 @@
               `Showing ${visibleItems.length} of ${totalCount} schedules`
             ))}
           </span>
-          <div class="inline-actions" style="gap:6px;">
+          <div class="inline-actions" style="gap:6px;flex-wrap:wrap;">
+            ${pendingRunCount ? `<button type="button" class="btn-mini btn-primary" id="runAllSchedBtn">${escapeHtml(txt(`Jalankan Semua (${pendingRunCount})`, `Run All (${pendingRunCount})`))}</button>` : ""}
             ${doneOrMissedCount ? `<button type="button" class="btn-mini" id="clearDoneSchedBtn">${escapeHtml(txt(`Bersihkan Selesai (${doneOrMissedCount})`, `Clear Done (${doneOrMissedCount})`))}</button>` : ""}
             <button type="button" class="btn-mini" id="clearAllSchedBtn">${escapeHtml(txt("Hapus Semua", "Clear All"))}</button>
           </div>
         </div>
       `;
+      const runAllBtn = bar.querySelector("#runAllSchedBtn");
+      if (runAllBtn) {
+        runAllBtn.addEventListener("click", () => {
+          openModal(txt("Jalankan Semua Jadwal Sekarang", "Run All Schedules Now"), (mBody) => {
+            const note = document.createElement("p");
+            note.className = "helper-note";
+            note.textContent = txt(
+              `Jadwal #1 akan langsung diposting sekarang, lalu ${pendingRunCount - 1} jadwal berikutnya otomatis jalan berurutan sesuai jeda di bawah. Kamu tidak perlu klik satu per satu.`,
+              `Schedule #1 starts immediately, and the remaining ${pendingRunCount - 1} schedules run automatically in order using the interval below.`
+            );
+            mBody.appendChild(note);
+
+            const gapField = document.createElement("div");
+            gapField.className = "field";
+            gapField.innerHTML = `
+              <label for="runAllGapMins">${escapeHtml(txt("Jeda Antar Jadwal (menit)", "Gap Between Schedules (minutes)"))}</label>
+              <input id="runAllGapMins" class="input" type="number" min="1" max="240" step="1" value="5" />
+              <p class="helper-note">${escapeHtml(txt("Disarankan 5–20 menit agar akun Facebook tetap aman dari pembatasan spam.", "Recommended 5–20 minutes to keep your Facebook account safe from spam limits."))}</p>
+            `;
+            mBody.appendChild(gapField);
+
+            const goBtn = document.createElement("button");
+            goBtn.type = "button";
+            goBtn.className = "btn-primary btn-sm";
+            goBtn.textContent = txt(`Mulai Jalankan ${pendingRunCount} Jadwal`, `Start ${pendingRunCount} Schedules`);
+            goBtn.addEventListener("click", async () => {
+              const gapVal = Math.max(1, Math.min(240, Number(gapField.querySelector("#runAllGapMins").value) || 5));
+              goBtn.disabled = true;
+              const res = await chrome.runtime.sendMessage({
+                action: "runAllScheduledNow",
+                gapMinutes: gapVal
+              }).catch(() => null);
+              if (res && res.ok) {
+                const { scheduledPosts = [], schedulerPaused = false } = await chrome.storage.local.get(["scheduledPosts", "schedulerPaused"]);
+                state.scheduledPosts = scheduledPosts;
+                state.schedulerPaused = Boolean(schedulerPaused);
+                renderQueueTab();
+                renderQueueBadge();
+                closeModal();
+                toast(txt(
+                  `${res.total} jadwal dijalankan berurutan (jeda ${res.gapMinutes} menit).`,
+                  `${res.total} schedules started in sequence (${res.gapMinutes} min gap).`
+                ));
+              } else {
+                goBtn.disabled = false;
+                toast(res?.error || txt("Gagal menjalankan semua jadwal.", "Failed to start all schedules."));
+              }
+            });
+            mBody.appendChild(goBtn);
+          });
+        });
+      }
       const clearDoneBtn = bar.querySelector("#clearDoneSchedBtn");
       if (clearDoneBtn) {
         clearDoneBtn.addEventListener("click", async () => {
