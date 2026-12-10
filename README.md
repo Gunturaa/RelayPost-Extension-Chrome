@@ -1,6 +1,6 @@
 # RelayPost
 
-Ekstensi Chrome (Manifest V3) untuk menulis sekali dan mengirim atau menjadwalkan postingan ke banyak grup Facebook dengan jeda aman — dilengkapi impor jadwal massal (CSV + Folder Foto), distribusi rolling, spintax, serta backend lisensi & Admin Panel berbasis **Vercel + Supabase**.
+Ekstensi Chrome (Manifest V3) untuk menulis sekali dan mengirim atau menjadwalkan postingan ke banyak grup Facebook dengan jeda aman — dilengkapi impor jadwal massal (CSV + Folder Foto), distribusi rolling, dan spintax.
 
 > **Panduan PDF & Contoh File:**
 > - Panduan lengkap bergambar: [`Panduan-RelayPost.pdf`](Panduan-RelayPost.pdf)
@@ -145,29 +145,12 @@ Agar jadwal berjalan lancar dan akun Facebook tetap aman:
 ├── data/                         # Konfigurasi selector DOM
 ├── assets/                       # Ikon & template Excel bawaan ekstensi
 ├── contoh-jadwal-massal.csv      # Contoh file CSV impor jadwal massal
-├── Panduan-RelayPost.pdf         # Buku panduan pemakaian bergambar (PDF)
-└── web/                          # Website, License API (Vercel), Schema Supabase, & Admin Panel
+└── Panduan-RelayPost.pdf         # Buku panduan pemakaian bergambar (PDF)
 ```
-
----
-
-## Setup Backend Lisensi & Admin Panel (`web/`)
-
-Panduan deploy lengkap tersedia di [`web/README.md`](web/README.md). Ringkasnya:
-
-1. **Supabase** — Jalankan [`web/supabase-schema.sql`](web/supabase-schema.sql) di **Supabase SQL Editor** untuk membuat tabel `relaypost_licenses` dan `relaypost_license_devices` (dengan RLS aktif).
-2. **Vercel** — Deploy folder `web/` sebagai **Root Directory** dengan Framework Preset `Other`, lalu isi Environment Variables:
-   - `SUPABASE_URL`
-   - `SUPABASE_SECRET_KEY`
-   - `ADMIN_PASSWORD` *(untuk login ke `/admin`)*
-3. **Hubungkan Ekstensi** — Isi `verifyEndpoint` dan `checkoutUrl` di [`shared/license.js`](shared/license.js), serta tambahkan domain Vercel Anda ke `host_permissions` di [`manifest.json`](manifest.json).
-
-> **Mode Uji Coba Lokal:** Selama `verifyEndpoint` di [`shared/license.js`](shared/license.js) dibiarkan kosong (`""`), fitur PRO dapat diuji secara offline menggunakan kode demo berawalan `RLY-PRO-`.
 
 ---
 
 ## Privasi, Keamanan & Disclaimer
 
 - Ekstensi berjalan menggunakan sesi browser Anda sendiri dan **tidak pernah meminta atau menyimpan kata sandi Facebook**.
-- Jangan pernah commit file `.env.local`, kunci rahasia (`SUPABASE_SECRET_KEY`, `ADMIN_PASSWORD`), atau data kampanye pribadi ke Git.
 - Gunakan ekstensi ini secara bertanggung jawab serta patuhi aturan masing-masing grup dan Ketentuan Layanan Facebook.
